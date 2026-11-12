@@ -129,7 +129,7 @@ fn write_hex<'a>(
 
 /// Longest prefix, in bytes, that `Display`, `Debug` and the `as_hex` helpers hex-encode.
 ///
-/// Set to the largest `B0255`/`Str0255` value so those never truncate.
+/// Set to the largest `B0255` value so those never truncate.
 pub(super) const MAX_DISPLAY_BYTES: usize = 255;
 
 /// Hex-encodes at most [`MAX_DISPLAY_BYTES`] bytes straight into the formatter, followed by how

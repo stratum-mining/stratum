@@ -7,8 +7,9 @@
 //! by the corresponding `from_bytes` implementation and serializable by the
 //! corresponding `to_bytes` implementation for each type. Field values may be
 //! intentionally non-spec-compliant, except where the reference implementation
-//! enforces a protocol-level constraint during serialization, as it does for
-//! `F32` (NaN, ±Infinity, and negative values are rejected).
+//! enforces a protocol-level constraint: during serialization for `F32` (NaN,
+//! ±Infinity, and negative values are rejected), and during parsing for
+//! `STR0_255` (only printable ASCII is accepted).
 //!
 //! If parsing fails, it may indicate a bug in the SRI implementation or an
 //! issue in the generators themselves.
@@ -121,9 +122,12 @@ pub fn gen_b0255(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Generates a `Str0255` with a one-byte length prefix.
+/// Generates a `Str0255` with a one-byte length prefix and a printable ASCII payload.
 pub fn gen_str0255(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
-    let payload = gen_var_payload(u, 255)?;
+    let mut payload = gen_var_payload(u, 255)?;
+    for byte in &mut payload {
+        *byte = 0x20 + *byte % 0x5F;
+    }
     let mut buf = Vec::with_capacity(1 + payload.len());
     buf.push(payload.len() as u8);
     buf.extend_from_slice(&payload);
