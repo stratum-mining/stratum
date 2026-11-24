@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use binary_sv2::U256Owned;
 use bitcoin::hashes::siphash24;
 
 use super::prefix::AllocatedExtranoncePrefix;
@@ -24,11 +25,11 @@ use super::{bitvector::BitVector, bytes_needed, MAX_EXTRANONCE_LEN};
 /// assigned can search that space before the server assigns it. The
 /// `local_index` of each allocation is therefore derived from the `seed` given
 /// to the constructor: SipHash-2-4, keyed by the seed, of a counter gives an
-/// index, and the first free index from there on is taken. Without the seed,
-/// the indices a client has seen tell it nothing about where the next search
-/// starts.
+/// index, and the first free index from there on is taken (one neither held by
+/// a prefix nor reserved by a dropped one). Without the seed, the indices a
+/// client has seen tell it nothing about where the next search starts.
 ///
-/// A free index that follows a run of indices that are allocated is taken
+/// A free index that follows a run of indices that are not free is taken
 /// whenever the search starts within that run or on the index itself, so out
 /// of `max_channels` guesses at it, one more than the run is long are right.
 /// A client can lengthen a run by keeping the channels that extend it, and an
@@ -61,27 +62,63 @@ use super::{bitvector::BitVector, bytes_needed, MAX_EXTRANONCE_LEN};
 /// # Lifecycle
 ///
 /// Allocation lifetime is managed by ownership: each
-/// [`AllocatedExtranoncePrefix`] releases its allocation automatically when
-/// dropped. There is no explicit release API. Store the prefix alongside
-/// the channel state and the allocation is returned to the allocator when
-/// the channel state is dropped.
+/// [`AllocatedExtranoncePrefix`] ends its allocation automatically when
+/// dropped. Store the prefix alongside the channel state and the allocation
+/// ends when the channel state is dropped.
+///
+/// The index of a dropped prefix is not allocated again while the application
+/// may still return to a `prev_hash` its channel worked on. The application
+/// reports every `prev_hash` through [`set_prev_hash`](Self::set_prev_hash).
 ///
 /// # Memory
 ///
-/// The allocator uses an internal bitmap of `max_channels` bits
-/// (`max_channels / 8` bytes). See the module-level documentation for a
-/// reference table.
+/// The allocator uses two internal bitmaps of `max_channels` bits each
+/// (`max_channels / 4` bytes), and one more for each `prev_hash` it keeps
+/// track of, [`PAST_PREV_HASHES`] + 1 at most. See the module-level
+/// documentation for a reference table.
 pub struct ExtranonceAllocator {
     upstream_prefix: Vec<u8>,
     local_prefix_bytes: Vec<u8>,
     total_extranonce_len: u8,
+    /// Indices that cannot be allocated: held by a prefix, or dropped and not released yet.
+    allocation_bitmap: BitVector,
+    /// Indices whose prefix was dropped since the newest entry of `prev_hashes` was added.
+    ///
     /// `Arc` so each outstanding [`AllocatedExtranoncePrefix`] can hold a
-    /// `Weak` reference and clear its own bit from `Drop` without any locking.
-    allocation_bitmap: Arc<BitVector>,
+    /// `Weak` reference and set its own bit from `Drop` without any locking.
+    dropped_bitmap: Arc<BitVector>,
     /// SipHash keys taken from the constructor's `seed`.
     index_keys: (u64, u64),
     /// Number of indices derived from `index_keys` so far.
     derived_indices: u64,
+    /// The current `prev_hash` and the [`PAST_PREV_HASHES`] most recently left ones, oldest
+    /// entry first. Returning to one of them does not move it.
+    prev_hashes: Vec<TrackedPrevHash>,
+    /// Position in `prev_hashes` of the current `prev_hash`.
+    current_prev_hash: usize,
+    /// Number of times the `prev_hash` changed.
+    prev_hash_changes: u64,
+}
+
+/// Number of `prev_hash`es the application has left that an [`ExtranonceAllocator`] keeps
+/// track of, on top of the current one.
+///
+/// The prefix of a dropped channel stays reserved while any `prev_hash` the application may
+/// return to is one that channel could have had a share accepted on. Only this many most
+/// recently left `prev_hash`es are tracked, so the application must not return to any other
+/// one it has been on, and its channels must not remember accepted shares for more than
+/// these.
+pub const PAST_PREV_HASHES: usize = 3;
+
+// A `prev_hash` the application is on or may return to.
+struct TrackedPrevHash {
+    prev_hash: U256Owned,
+    // value of `prev_hash_changes` when the application last left it
+    left_at: u64,
+    // Indices that stay reserved while this entry or one before it is tracked: their prefix
+    // was dropped after this entry was added and before the next one that is still tracked
+    // was, so their channels could have had shares accepted on these `prev_hash`es.
+    dropped: BitVector,
 }
 
 impl core::fmt::Debug for ExtranonceAllocator {
@@ -93,7 +130,7 @@ impl core::fmt::Debug for ExtranonceAllocator {
             .field("rollable_extranonce_size", &self.rollable_extranonce_size())
             .field("total_extranonce_len", &self.total_extranonce_len)
             .field("max_channels", &self.max_channels())
-            .field("allocated_count", &self.allocation_bitmap.count_ones())
+            .field("allocated_count", &self.allocated_count())
             .finish()
     }
 }
@@ -105,8 +142,10 @@ impl ExtranonceAllocator {
     ///   of the allocator's region. Can be empty. Typically used as a server
     ///   identifier.
     /// - `total_extranonce_len`: Total extranonce length in bytes (≤ 32).
-    /// - `max_channels`: Maximum concurrent channels. Determines the size of
-    ///   the internal allocation bitmap (`max_channels / 8` bytes) and the
+    /// - `max_channels`: Maximum number of channels, counting the ones that are open and
+    ///   the closed ones whose prefix [`set_prev_hash`](Self::set_prev_hash) still keeps
+    ///   reserved. Determines the size of
+    ///   the internal bitmaps (up to `max_channels * 3 / 4` bytes) and the
     ///   width of the `local_index` region. See the
     ///   [Memory](#memory) section on [`ExtranonceAllocator`] for a reference
     ///   table.
@@ -143,8 +182,10 @@ impl ExtranonceAllocator {
     ///   after the upstream prefix. Can be empty. Useful for shrinking
     ///   `rollable` to a specific target size, or for embedding a tag/identifier.
     /// - `total_extranonce_len`: Total extranonce length in bytes (≤ 32).
-    /// - `max_channels`: Maximum concurrent channels. Determines the width of
-    ///   `local_index` and the size of the internal allocation bitmap. See
+    /// - `max_channels`: Maximum number of channels, counting the ones that are open and
+    ///   the closed ones whose prefix [`set_prev_hash`](Self::set_prev_hash) still keeps
+    ///   reserved. Determines the width of
+    ///   `local_index` and the size of the internal bitmaps. See
     ///   the [Memory](#memory) section on [`ExtranonceAllocator`] for a
     ///   reference table.
     /// - `seed`: 16 bytes from a cryptographically secure random number
@@ -177,10 +218,10 @@ impl ExtranonceAllocator {
     ///
     /// # Lifecycle
     ///
-    /// The allocation is released automatically when the returned
+    /// The allocation ends automatically when the returned
     /// [`AllocatedExtranoncePrefix`] is dropped. Store the prefix on the
-    /// channel state and let ownership handle cleanup — no explicit
-    /// release call is needed.
+    /// channel state and let ownership handle cleanup. Its index becomes
+    /// available again once [`set_prev_hash`](Self::set_prev_hash) releases it.
     pub fn allocate_extended(
         &mut self,
         min_rollable_size: usize,
@@ -196,7 +237,7 @@ impl ExtranonceAllocator {
             idx as u32,
             self.upstream_prefix_len(),
             self.build_extended_prefix(idx),
-            Arc::downgrade(&self.allocation_bitmap),
+            Arc::downgrade(&self.dropped_bitmap),
         ))
     }
 
@@ -208,10 +249,10 @@ impl ExtranonceAllocator {
     ///
     /// # Lifecycle
     ///
-    /// The allocation is released automatically when the returned
+    /// The allocation ends automatically when the returned
     /// [`AllocatedExtranoncePrefix`] is dropped. Store the prefix on the
-    /// channel state and let ownership handle cleanup — no explicit
-    /// release call is needed.
+    /// channel state and let ownership handle cleanup. Its index becomes
+    /// available again once [`set_prev_hash`](Self::set_prev_hash) releases it.
     pub fn allocate_standard(
         &mut self,
     ) -> Result<AllocatedExtranoncePrefix, ExtranonceAllocatorError> {
@@ -223,8 +264,85 @@ impl ExtranonceAllocator {
             idx as u32,
             self.upstream_prefix_len(),
             self.build_standard_prefix(idx),
-            Arc::downgrade(&self.allocation_bitmap),
+            Arc::downgrade(&self.dropped_bitmap),
         ))
+    }
+
+    /// Tell the allocator which `prev_hash` the application's channels work on from now on.
+    ///
+    /// A prefix must not be assigned to a second channel while a share can still be accepted
+    /// on a `prev_hash` that the first channel worked on: the second channel could repeat that
+    /// search, and its client could submit the shares that were accepted on the first one all
+    /// over again. A dropped prefix therefore keeps its index reserved for as long as the
+    /// allocator still tracks one of the `prev_hash`es it was tracking when the prefix was
+    /// dropped.
+    ///
+    /// The allocator tracks the current `prev_hash` and the [`PAST_PREV_HASHES`] most recently
+    /// left ones. Returning to a tracked `prev_hash` does not make room for another one, so the
+    /// prefixes dropped under two `prev_hash`es that keep replacing each other stay reserved.
+    ///
+    /// The application calls this with every `prev_hash` it puts its channels on, the first
+    /// one included, before any channel accepts a share on it. A repeated `prev_hash` changes
+    /// nothing. A prefix dropped before the first call is treated as dropped under the first
+    /// `prev_hash`.
+    ///
+    /// The indices of reserved prefixes count against `max_channels` like the ones that are
+    /// held, and an application that never calls this, or never moves to a new `prev_hash`,
+    /// runs out of indices.
+    pub fn set_prev_hash(&mut self, prev_hash: U256Owned) {
+        if let Some(current) = self.prev_hashes.get_mut(self.current_prev_hash) {
+            if current.prev_hash == prev_hash {
+                return;
+            }
+            self.prev_hash_changes += 1;
+            current.left_at = self.prev_hash_changes;
+        }
+        if let Some(returned_to) = self
+            .prev_hashes
+            .iter()
+            .position(|tracked| tracked.prev_hash == prev_hash)
+        {
+            self.current_prev_hash = returned_to;
+            return;
+        }
+
+        if let Some(newest) = self.prev_hashes.last() {
+            newest.dropped.set_bits_taken_from(&self.dropped_bitmap);
+        }
+        if self.prev_hashes.len() > PAST_PREV_HASHES {
+            // the least recently left one makes room
+            let forgotten = (0..self.prev_hashes.len())
+                .min_by_key(|&i| self.prev_hashes[i].left_at)
+                .expect("not empty");
+            let forgotten_dropped = self.prev_hashes.remove(forgotten).dropped;
+            match forgotten.checked_sub(1) {
+                // still reserved for the entries before the forgotten one
+                Some(previous) => self.prev_hashes[previous]
+                    .dropped
+                    .set_bits_taken_from(&forgotten_dropped),
+                None => self
+                    .allocation_bitmap
+                    .clear_bits_taken_from(&forgotten_dropped),
+            }
+        }
+        self.prev_hashes.push(TrackedPrevHash {
+            prev_hash,
+            left_at: 0,
+            dropped: BitVector::new(self.allocation_bitmap.capacity()),
+        });
+        self.current_prev_hash = self.prev_hashes.len() - 1;
+    }
+
+    /// Make the index of every dropped prefix available again, whatever `prev_hash` it is
+    /// reserved for.
+    #[cfg(test)]
+    pub(crate) fn release_dropped_prefixes(&mut self) {
+        self.allocation_bitmap
+            .clear_bits_taken_from(&self.dropped_bitmap);
+        for tracked in &self.prev_hashes {
+            self.allocation_bitmap
+                .clear_bits_taken_from(&tracked.dropped);
+        }
     }
 
     /// The `upstream_prefix` region bytes.
@@ -343,15 +461,25 @@ impl ExtranonceAllocator {
         self.total_extranonce_len
     }
 
-    /// Number of currently allocated channels.
+    /// Number of prefixes currently held, i.e. allocated and not dropped yet.
+    ///
+    /// The index of a dropped prefix is not counted, although it stays reserved until
+    /// [`set_prev_hash`](Self::set_prev_hash) releases it.
     ///
     /// Bounded by `max_channels` (`u32`).
     #[inline]
     pub fn allocated_count(&self) -> u32 {
-        self.allocation_bitmap.count_ones()
+        let reserved = self.dropped_bitmap.count_ones()
+            + self
+                .prev_hashes
+                .iter()
+                .map(|tracked| tracked.dropped.count_ones())
+                .sum::<u32>();
+        self.allocation_bitmap.count_ones().saturating_sub(reserved)
     }
 
-    /// Maximum number of concurrent channels.
+    /// Maximum number of channels, counting the ones that are open and the closed ones whose
+    /// prefix [`set_prev_hash`](Self::set_prev_hash) still keeps reserved.
     #[inline]
     pub fn max_channels(&self) -> u32 {
         // The bitmap was constructed from a `u32` passed to `new`/`from_upstream_prefix`,
@@ -380,18 +508,23 @@ impl ExtranonceAllocator {
             return Err(ExtranonceAllocatorError::PrefixExceedsTotalLength);
         }
 
-        let allocation_bitmap = Arc::new(BitVector::new(max_channels as usize));
+        let allocation_bitmap = BitVector::new(max_channels as usize);
+        let dropped_bitmap = Arc::new(BitVector::new(max_channels as usize));
 
         Ok(Self {
             upstream_prefix,
             local_prefix_bytes,
             total_extranonce_len,
             allocation_bitmap,
+            dropped_bitmap,
             index_keys: (
                 u64::from_le_bytes(seed[..8].try_into().expect("8 bytes")),
                 u64::from_le_bytes(seed[8..].try_into().expect("8 bytes")),
             ),
             derived_indices: 0,
+            prev_hashes: Vec::new(),
+            current_prev_hash: 0,
+            prev_hash_changes: 0,
         })
     }
 
@@ -464,7 +597,7 @@ pub enum ExtranonceAllocatorError {
     ZeroMaxChannels,
     /// `upstream_prefix_len + local_prefix_len + local_index_len` exceeds `total_extranonce_len`.
     PrefixExceedsTotalLength,
-    /// All channels are allocated — no more capacity.
+    /// Every index is held by a prefix or reserved by a dropped one — no more capacity.
     CapacityExhausted,
     /// The requested rollable extranonce size exceeds `rollable_extranonce_size`.
     InvalidRollableSize,
@@ -483,7 +616,12 @@ impl core::fmt::Display for ExtranonceAllocatorError {
                     "upstream_prefix + local_prefix + local_index exceeds total_extranonce_len"
                 )
             }
-            Self::CapacityExhausted => write!(f, "all channels are allocated — no more capacity"),
+            Self::CapacityExhausted => {
+                write!(
+                    f,
+                    "all channels are allocated or reserved — no more capacity"
+                )
+            }
             Self::InvalidRollableSize => {
                 write!(f, "requested rollable size exceeds available space")
             }
@@ -615,9 +753,11 @@ mod tests {
         assert_eq!(alloc.allocated_count(), 256);
 
         let freed_bytes = prefixes[42].as_bytes().to_vec();
-        // Remove from the Vec and drop the prefix -> slot freed by Drop.
+        // Remove from the Vec and drop the prefix -> slot freed once dropped prefixes are
+        // released.
         drop(prefixes.remove(42));
         assert_eq!(alloc.allocated_count(), 255);
+        alloc.release_dropped_prefixes();
 
         let reused = alloc.allocate_extended(5).unwrap();
         assert_eq!(reused.as_bytes(), freed_bytes.as_slice());
@@ -629,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_frees_and_allows_reuse() {
+    fn dropped_prefix_is_reusable_only_once_released() {
         // local_index(1), rollable = 5 (max_channels = 4 -> 1 byte)
         let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16]).unwrap();
 
@@ -643,7 +783,20 @@ mod tests {
         let freed_bytes = p1.as_bytes().to_vec();
         drop(p1);
         assert_eq!(alloc.allocated_count(), 3);
+        assert_eq!(
+            alloc.allocate_extended(5).unwrap_err(),
+            ExtranonceAllocatorError::CapacityExhausted
+        );
 
+        alloc.release_dropped_prefixes();
+        assert_eq!(alloc.allocated_count(), 3);
+        let reused = alloc.allocate_extended(5).unwrap();
+        assert_eq!(reused.as_bytes(), freed_bytes.as_slice());
+
+        // a prefix dropped after a release waits for the next one
+        drop(reused);
+        assert!(alloc.allocate_extended(5).is_err());
+        alloc.release_dropped_prefixes();
         let reused = alloc.allocate_extended(5).unwrap();
         assert_eq!(reused.as_bytes(), freed_bytes.as_slice());
 
@@ -652,6 +805,114 @@ mod tests {
         drop(p3);
         drop(reused);
         assert_eq!(alloc.allocated_count(), 0);
+    }
+
+    // one channel on a full allocator: whether its dropped prefix can be allocated again
+    fn full_allocator() -> (ExtranonceAllocator, AllocatedExtranoncePrefix) {
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 1, [0; 16]).unwrap();
+        let prefix = alloc.allocate_extended(5).unwrap();
+        (alloc, prefix)
+    }
+
+    fn prev_hash(i: u8) -> U256Owned {
+        [i; 32].into()
+    }
+
+    #[test]
+    fn dropped_prefix_stays_reserved_when_the_prev_hash_comes_back() {
+        let (mut alloc, prefix) = full_allocator();
+        alloc.set_prev_hash(prev_hash(0));
+        drop(prefix);
+
+        // two prev_hashes that keep replacing each other never make room for a third
+        for _ in 0..2 * PAST_PREV_HASHES {
+            alloc.set_prev_hash(prev_hash(1));
+            assert!(alloc.allocate_extended(5).is_err());
+            alloc.set_prev_hash(prev_hash(0));
+            assert!(alloc.allocate_extended(5).is_err());
+        }
+        assert_eq!(alloc.allocated_count(), 0);
+    }
+
+    #[test]
+    fn dropped_prefix_is_released_once_its_prev_hash_is_forgotten() {
+        let (mut alloc, prefix) = full_allocator();
+        // dropped before the first prev_hash: counts as dropped under it
+        drop(prefix);
+        alloc.set_prev_hash(prev_hash(0));
+
+        for i in 1..=PAST_PREV_HASHES as u8 {
+            alloc.set_prev_hash(prev_hash(i));
+            // repeating the current prev_hash changes nothing
+            alloc.set_prev_hash(prev_hash(i));
+            assert!(alloc.allocate_extended(5).is_err());
+        }
+        alloc.set_prev_hash(prev_hash(PAST_PREV_HASHES as u8 + 1));
+        assert!(alloc.allocate_extended(5).is_ok());
+    }
+
+    #[test]
+    fn dropped_prefix_outlives_its_prev_hash_while_an_older_one_is_tracked() {
+        let (mut alloc, prefix) = full_allocator();
+        // the channel worked on 0 and 1, and is dropped under 1
+        alloc.set_prev_hash(prev_hash(0));
+        alloc.set_prev_hash(prev_hash(1));
+        drop(prefix);
+
+        // 0 is left again after 1 was, so 1 is forgotten first
+        alloc.set_prev_hash(prev_hash(0));
+        let mut next = 2;
+        for _ in 0..PAST_PREV_HASHES {
+            alloc.set_prev_hash(prev_hash(next));
+            next += 1;
+            assert!(alloc.allocate_extended(5).is_err());
+        }
+        assert!(alloc
+            .prev_hashes
+            .iter()
+            .all(|t| t.prev_hash != prev_hash(1)));
+        assert!(alloc
+            .prev_hashes
+            .iter()
+            .any(|t| t.prev_hash == prev_hash(0)));
+
+        // forgetting 0 releases the prefix
+        alloc.set_prev_hash(prev_hash(next));
+        assert!(alloc
+            .prev_hashes
+            .iter()
+            .all(|t| t.prev_hash != prev_hash(0)));
+        assert!(alloc.allocate_extended(5).is_ok());
+    }
+
+    #[test]
+    fn prefixes_dropped_under_different_prev_hashes_are_released_in_turn() {
+        // local_index(1), rollable = 5
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16]).unwrap();
+        let mut held: Vec<_> = (0..4)
+            .map(|_| alloc.allocate_extended(5).unwrap())
+            .collect();
+
+        // one prefix dropped under each of the prev_hashes 0, 1 and 2
+        let mut dropped = Vec::new();
+        for i in 0..3 {
+            alloc.set_prev_hash(prev_hash(i));
+            dropped.push(held.pop().unwrap().as_bytes().to_vec());
+        }
+        assert_eq!(alloc.allocated_count(), 1);
+        alloc.set_prev_hash(prev_hash(3));
+        assert!(alloc.allocate_extended(5).is_err());
+
+        // each new prev_hash makes the allocator forget the oldest one
+        for (i, released) in dropped.iter().enumerate() {
+            alloc.set_prev_hash(prev_hash(4 + i as u8));
+            // repeating the current prev_hash changes nothing
+            alloc.set_prev_hash(prev_hash(4 + i as u8));
+            held.push(alloc.allocate_extended(5).unwrap());
+            assert_eq!(held.last().unwrap().as_bytes(), released.as_slice());
+            assert!(alloc.allocate_extended(5).is_err());
+            assert_eq!(alloc.allocated_count(), 2 + i as u32);
+        }
     }
 
     #[test]
@@ -671,6 +932,7 @@ mod tests {
             // free the indices two and five steps after it
             let (near, far) = ((start + 2) % 8, (start + 5) % 8);
             held.retain(|p| p.as_bytes()[0] != near && p.as_bytes()[0] != far);
+            alloc.release_dropped_prefixes();
 
             held.push(alloc.allocate_extended(5).unwrap());
             assert_eq!(held.last().unwrap().as_bytes()[0], near);
@@ -707,9 +969,9 @@ mod tests {
     }
 
     #[test]
-    fn prefix_drop_frees_slot_on_scope_exit() {
+    fn prefix_drop_on_scope_exit_ends_allocation() {
         // Verify that a prefix dropping at end-of-scope (without an explicit
-        // `drop` call) still releases its slot.
+        // `drop` call) still ends its allocation.
         let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16]).unwrap();
         {
             let _p = alloc.allocate_extended(5).unwrap();
