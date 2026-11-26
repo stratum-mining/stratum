@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! Handshake<Initiator>     --step_0()-------> (HandshakeMessage, Handshake<InitiatorSent>)
-//! Handshake<InitiatorSent> --step_2(msg)----> Transport
+//! Handshake<InitiatorSent> --step_2(msg)----> (Transport, Certificate)
 //! Handshake<Responder>     --step_1(re_pub)-> (HandshakeMessage, Transport)
 //! Transport                --split()--------> (TransportEncryptState, TransportDecryptState)
 //! ```
@@ -24,8 +24,8 @@ use alloc::boxed::Box;
 use buffer_sv2::Buffer as IsBuffer;
 use framing_sv2::framing::HandshakeMessage;
 use noise_sv2::{
-    AeadBuffer, AeadError, Initiator, NoiseDecryptor, NoiseEncryptor, NoiseEngine, Responder,
-    ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE,
+    AeadBuffer, AeadError, Certificate, Initiator, NoiseDecryptor, NoiseEncryptor, NoiseEngine,
+    Responder, ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE,
 };
 
 /// A handshake role that is waiting on a message from its counterpart.
@@ -134,17 +134,18 @@ impl Handshake<Initiator> {
 }
 
 impl Handshake<InitiatorSent> {
-    /// Completes the handshake with the responder's reply, consuming the state.
+    /// Completes the handshake with the responder's reply, consuming the state. Returns the
+    /// [`Transport`] and the responder's [`Certificate`] the initiator verified.
     #[cfg(feature = "std")]
     pub fn step_2(
         self,
         message: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE],
-    ) -> Result<Transport> {
+    ) -> Result<(Transport, Certificate)> {
         self.role
             .0
             .step_2(message)
             .map_err(Into::into)
-            .map(Transport::new)
+            .map(|(engine, certificate)| (Transport::new(engine), certificate))
     }
 
     /// [`Self::step_2`] given the current system time, for `no_std` environments that have
@@ -154,12 +155,12 @@ impl Handshake<InitiatorSent> {
         self,
         message: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE],
         now: u32,
-    ) -> Result<Transport> {
+    ) -> Result<(Transport, Certificate)> {
         self.role
             .0
             .step_2_with_now(message, now)
             .map_err(Into::into)
-            .map(Transport::new)
+            .map(|(engine, certificate)| (Transport::new(engine), certificate))
     }
 }
 

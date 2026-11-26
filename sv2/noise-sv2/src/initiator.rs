@@ -45,7 +45,7 @@ use crate::{
     cipher_state::{Cipher, CipherState},
     error::Error,
     handshake::HandshakeOp,
-    signature_message::SignatureNoiseMessage,
+    signature_message::{Certificate, SignatureNoiseMessage},
     AeadError, NoiseEngine, ELLSWIFT_ENCODING_SIZE, ENCRYPTED_ELLSWIFT_ENCODING_SIZE,
     ENCRYPTED_SIGNATURE_NOISE_MESSAGE_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE,
     SIGNATURE_NOISE_MESSAGE_SIZE,
@@ -248,10 +248,10 @@ impl Initiator {
     /// authority public key to ensure the responder's authenticity.
     ///
     /// On success, this method returns a [`NoiseEngine`] instance initialized with session ciphers
-    /// for secure communication. If the provided `message` has an incorrect length, it returns an
-    /// [`Error::InvalidMessageLength`]. If the certificate fails verification, it returns an
-    /// [`Error::InvalidCertificate`] carrying the [`SignatureNoiseMessage`] and the check it
-    /// failed.
+    /// for secure communication, and the [`Certificate`] it verified. If the provided `message` has
+    /// an incorrect length, it returns an [`Error::InvalidMessageLength`]. If the certificate fails
+    /// verification, it returns an [`Error::InvalidCertificate`] carrying the
+    /// [`SignatureNoiseMessage`] and the check it failed.
     ///
     /// # Security
     ///
@@ -262,7 +262,7 @@ impl Initiator {
     pub fn step_2(
         self: Box<Self>,
         message: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE],
-    ) -> Result<NoiseEngine, Error> {
+    ) -> Result<(NoiseEngine, Certificate), Error> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -281,7 +281,7 @@ impl Initiator {
         mut self: Box<Self>,
         message: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE],
         now: u32,
-    ) -> Result<NoiseEngine, Error> {
+    ) -> Result<(NoiseEngine, Certificate), Error> {
         // 2. interprets first 64 bytes as ElligatorSwift encoding of x-coordinate of public key
         // from this is derived the 32-bytes remote ephemeral public key `re.public_key`
         let mut elliswift_theirs_ephemeral_serialized: [u8; ELLSWIFT_ENCODING_SIZE] =
@@ -373,7 +373,12 @@ impl Initiator {
             encryptor,
             decryptor,
         };
-        Ok(engine)
+        let certificate = Certificate {
+            signature_noise_message: signature_message,
+            server_static_pubkey: rs_pk_xonly,
+            authority_pubkey: self.responder_authority_pk,
+        };
+        Ok((engine, certificate))
     }
 
     // Securely erases sensitive data from the [`Initiator`] memory.

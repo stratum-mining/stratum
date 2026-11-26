@@ -35,7 +35,8 @@
 //!
 //! Every [`Initiator`] pins the responder's authority public key and verifies the certificate
 //! received during the handshake against it, as the Sv2 spec requires (section 4.5.3). The crate
-//! offers no handshake that skips that step: a session is authenticated or not established.
+//! offers no handshake that skips that step: a session is authenticated or not established. The
+//! certificate it verified is returned by [`Initiator::step_2`] next to the [`NoiseEngine`].
 //!
 //! ## Authority key custody
 //!
@@ -212,4 +213,4 @@ impl NoiseDecryptor {
 pub use error::Error;
 pub use initiator::Initiator;
 pub use responder::Responder;
-pub use signature_message::{CertificateError, SignatureNoiseMessage};
+pub use signature_message::{Certificate, CertificateError, SignatureNoiseMessage};
