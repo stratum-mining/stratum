@@ -62,8 +62,14 @@ fn fmt_sequence_debug<T: fmt::Debug>(
         .finish()
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Seq0255<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Seq0255<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// Iterates over element payload bytes without allocating.
     pub fn iter_bytes(&self) -> impl Iterator<Item = &[u8]> {
@@ -71,8 +77,13 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Seq0255Owned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Seq0255Owned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// Iterates over element payload bytes without allocating.
     pub fn iter_bytes(&self) -> impl Iterator<Item = &[u8]> {
@@ -80,8 +91,14 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Seq064K<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Seq064K<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// Iterates over element payload bytes without allocating.
     pub fn iter_bytes(&self) -> impl Iterator<Item = &[u8]> {
@@ -89,8 +106,13 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Seq064KOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Seq064KOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// Iterates over element payload bytes without allocating.
     pub fn iter_bytes(&self) -> impl Iterator<Item = &[u8]> {
@@ -594,6 +616,7 @@ impl_into_encodable_field_for_borrowed_seq!(Mac<'a>);
 impl_into_encodable_field_for_borrowed_seq!(Signature<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B032<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B0255<'a>);
+impl_into_encodable_field_for_borrowed_seq!(Str0255<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B064K<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B016M<'a>);
 
@@ -608,6 +631,7 @@ impl_into_encodable_field_for_owned_seq!(MacOwned);
 impl_into_encodable_field_for_owned_seq!(SignatureOwned);
 impl_into_encodable_field_for_owned_seq!(B032Owned);
 impl_into_encodable_field_for_owned_seq!(B0255Owned);
+impl_into_encodable_field_for_owned_seq!(Str0255Owned);
 impl_into_encodable_field_for_owned_seq!(B064KOwned);
 impl_into_encodable_field_for_owned_seq!(B016MOwned);
 
@@ -653,11 +677,19 @@ impl<T: Fixed> Sv2Option<'_, T> {
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Seq0255<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Seq0255<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// converts into an owned sequence.
-    pub fn into_owned(self) -> Seq0255Owned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>> {
+    pub fn into_owned(
+        self,
+    ) -> Seq0255Owned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>> {
         let seq = self.0;
         let owned_seq = seq.into_iter().map(|x| x.into_owned()).collect();
         // Safe unwrap cause the initial value is a valid Seq0255
@@ -665,11 +697,19 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Sv2Option<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Sv2Option<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// converts into an owned option.
-    pub fn into_owned(self) -> Sv2OptionOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>> {
+    pub fn into_owned(
+        self,
+    ) -> Sv2OptionOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>> {
         let inner = self.into_inner();
         let owned_inner = inner.map(|x| x.into_owned());
         Sv2OptionOwned::new(owned_inner)
@@ -684,11 +724,19 @@ impl<T: Fixed> Seq064K<'_, T> {
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Seq064K<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Seq064K<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// converts into an owned sequence.
-    pub fn into_owned(self) -> Seq064KOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>> {
+    pub fn into_owned(
+        self,
+    ) -> Seq064KOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>> {
         let seq = self.0;
         let owned_seq = seq.into_iter().map(|x| x.into_owned()).collect();
         // Safe unwrap cause the initial value is a valid Seq064K
@@ -705,7 +753,7 @@ pub struct Sv2Option<'a, T>(Vec<T>, PhantomData<&'a T>);
 pub struct Sv2OptionOwned<T>(Vec<T>);
 
 // TODO add test for that
-impl<'a, const SIZE: usize> Sv2Option<'a, super::inner::Inner<'a, true, SIZE, 0, 0>> {
+impl<'a, const SIZE: usize> Sv2Option<'a, super::inner::Inner<'a, true, SIZE, 0, 0, false>> {
     /// Gets the owned first element of the sequence, if present
     pub fn to_option(&self) -> Option<Vec<u8>> {
         match self.0.len() {
@@ -717,8 +765,14 @@ impl<'a, const SIZE: usize> Sv2Option<'a, super::inner::Inner<'a, true, SIZE, 0,
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Sv2Option<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Sv2Option<'a, Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// Gets the reference to the first element's payload bytes, if present.
     pub fn as_option_bytes(&self) -> Option<&[u8]> {
@@ -731,8 +785,13 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Sv2OptionOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Sv2OptionOwned<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
 {
     /// Gets the reference to the first element's payload bytes, if present.
     pub fn as_option_bytes(&self) -> Option<&[u8]> {

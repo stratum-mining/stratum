@@ -35,42 +35,42 @@ pub use seq_inner::{Seq0255, Seq0255Owned, Seq064K, Seq064KOwned, Sv2Option, Sv2
 
 /// Type alias for a 32-byte slice or owned data (commonly used for cryptographic
 /// hashes or IDs) represented using the `Inner` type with fixed-size configuration.
-pub type U256<'a> = Inner<'a, true, 32, 0, 0>;
-pub type U256Owned = InnerOwned<true, 32, 0, 0>;
+pub type U256<'a> = Inner<'a, true, 32, 0, 0, false>;
+pub type U256Owned = InnerOwned<true, 32, 0, 0, false>;
 /// Type alias for a 16-byte message authentication code.
-pub type Mac<'a> = Inner<'a, true, 16, 0, 0>;
-pub type MacOwned = InnerOwned<true, 16, 0, 0>;
+pub type Mac<'a> = Inner<'a, true, 16, 0, 0, false>;
+pub type MacOwned = InnerOwned<true, 16, 0, 0, false>;
 /// Type alias for a 32-byte Secp256k1 public key x-coordinate.
-pub type PubKey<'a> = Inner<'a, true, 32, 0, 0>;
-pub type PubKeyOwned = InnerOwned<true, 32, 0, 0>;
+pub type PubKey<'a> = Inner<'a, true, 32, 0, 0, false>;
+pub type PubKeyOwned = InnerOwned<true, 32, 0, 0, false>;
 /// Type alias for a 64-byte ElligatorSwift encoded Secp256k1 public key x-coordinate
 /// (see BIP 324), as exchanged during the Noise handshake.
-pub type EllSwiftPubKey<'a> = Inner<'a, true, 64, 0, 0>;
-pub type EllSwiftPubKeyOwned = InnerOwned<true, 64, 0, 0>;
+pub type EllSwiftPubKey<'a> = Inner<'a, true, 64, 0, 0, false>;
+pub type EllSwiftPubKeyOwned = InnerOwned<true, 64, 0, 0, false>;
 /// Type alias for a 64-byte cryptographic signature represented using the
 /// `Inner` type with fixed-size configuration.
-pub type Signature<'a> = Inner<'a, true, 64, 0, 0>;
-pub type SignatureOwned = InnerOwned<true, 64, 0, 0>;
+pub type Signature<'a> = Inner<'a, true, 64, 0, 0, false>;
+pub type SignatureOwned = InnerOwned<true, 64, 0, 0, false>;
 /// Type alias for a variable-sized byte array with a maximum size of 32 bytes,
 /// represented using the `Inner` type with a 1-byte header.
-pub type B032<'a> = Inner<'a, false, 1, 1, 32>;
-pub type B032Owned = InnerOwned<false, 1, 1, 32>;
+pub type B032<'a> = Inner<'a, false, 1, 1, 32, false>;
+pub type B032Owned = InnerOwned<false, 1, 1, 32, false>;
 /// Type alias for a variable-sized byte array with a maximum size of 255 bytes,
 /// represented using the `Inner` type with a 1-byte header.
-pub type B0255<'a> = Inner<'a, false, 1, 1, 255>;
-pub type B0255Owned = InnerOwned<false, 1, 1, 255>;
-/// Type alias for a variable-sized string with a maximum size of 255 bytes,
+pub type B0255<'a> = Inner<'a, false, 1, 1, 255, false>;
+pub type B0255Owned = InnerOwned<false, 1, 1, 255, false>;
+/// Type alias for a variable-sized printable ASCII string with a maximum size of 255 bytes,
 /// represented using the `Inner` type with a 1-byte header.
-pub type Str0255<'a> = Inner<'a, false, 1, 1, 255>;
-pub type Str0255Owned = InnerOwned<false, 1, 1, 255>;
+pub type Str0255<'a> = Inner<'a, false, 1, 1, 255, true>;
+pub type Str0255Owned = InnerOwned<false, 1, 1, 255, true>;
 /// Type alias for a variable-sized byte array with a maximum size of 64 KB,
 /// represented using the `Inner` type with a 2-byte header.
-pub type B064K<'a> = Inner<'a, false, 1, 2, { u16::MAX as usize }>;
-pub type B064KOwned = InnerOwned<false, 1, 2, { u16::MAX as usize }>;
+pub type B064K<'a> = Inner<'a, false, 1, 2, { u16::MAX as usize }, false>;
+pub type B064KOwned = InnerOwned<false, 1, 2, { u16::MAX as usize }, false>;
 /// Type alias for a variable-sized byte array with a maximum size of ~16 MB,
 /// represented using the `Inner` type with a 3-byte header.
-pub type B016M<'a> = Inner<'a, false, 1, 3, { 2_usize.pow(24) - 1 }>;
-pub type B016MOwned = InnerOwned<false, 1, 3, { 2_usize.pow(24) - 1 }>;
+pub type B016M<'a> = Inner<'a, false, 1, 3, { 2_usize.pow(24) - 1 }, false>;
+pub type B016MOwned = InnerOwned<false, 1, 3, { 2_usize.pow(24) - 1 }, false>;
 
 fn bytes_to_hex<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> String {
     let mut hex = String::new();
@@ -113,22 +113,28 @@ impl B0255Owned {
 }
 
 impl Str0255<'_> {
-    /// Returns the value as a UTF-8 string if possible, otherwise as a hex string prefixed with 0x.
-    pub fn as_utf8_or_hex(&self) -> String {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => format!("0x{}", bytes_to_hex(self.as_bytes())),
-        }
+    /// Returns the validated printable ASCII payload as a string slice.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).expect("Str0255 always contains printable ASCII")
     }
 }
 
 impl Str0255Owned {
-    /// Returns the value as a UTF-8 string if possible, otherwise as a hex string prefixed with 0x.
-    pub fn as_utf8_or_hex(&self) -> String {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => format!("0x{}", bytes_to_hex(self.as_bytes())),
-        }
+    /// Returns the validated printable ASCII payload as a string slice.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).expect("Str0255 always contains printable ASCII")
+    }
+}
+
+impl fmt::Display for Str0255<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Str0255({})", self.as_str())
+    }
+}
+
+impl fmt::Display for Str0255Owned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Str0255({})", self.as_str())
     }
 }
 

@@ -1018,3 +1018,95 @@ mod test_owned_visibility {
         assert_eq!(owned.tail, 13);
     }
 }
+
+mod test_str0255 {
+    use super::*;
+    use core::convert::TryFrom;
+
+    #[derive(Clone, Deserialize, Serialize, PartialEq, Debug)]
+    struct Test<'decoder> {
+        s: Str0255<'decoder>,
+    }
+
+    #[test]
+    fn accepts_empty_boundaries_and_all_printable_ascii() {
+        let empty = Str0255::try_from("").unwrap();
+        assert_eq!(empty.as_str(), "");
+        assert_eq!(empty.to_string(), "Str0255()");
+        assert_eq!(empty.clone().into_owned().as_str(), "");
+
+        let printable: Vec<u8> = (0x20u8..=0x7E).collect();
+        let borrowed = Str0255::try_from(printable.as_slice()).unwrap();
+        let owned = Str0255Owned::try_from(printable.clone()).unwrap();
+        assert_eq!(borrowed, owned);
+        assert_eq!(borrowed.as_str(), core::str::from_utf8(&printable).unwrap());
+        assert_eq!(owned.as_str(), borrowed.as_str());
+
+        let max_len = "a".repeat(255);
+        let max_borrowed = Str0255::try_from(&max_len).unwrap();
+        assert_eq!(max_borrowed.len(), 255);
+
+        let expected = Test { s: borrowed };
+        let mut wire = to_bytes(expected.clone()).unwrap();
+        let decoded: Test = from_bytes(&mut wire[..]).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(
+            decoded.s.as_str(),
+            core::str::from_utf8(&printable).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_non_printable_ascii_on_construction_and_wire_decode() {
+        for byte in (0x00u8..=0x1F).chain(0x7Fu8..=0xFF) {
+            let payload = [b'a', byte, b'b'];
+            assert_eq!(
+                Str0255::try_from(payload.as_slice()).unwrap_err(),
+                Error::NonPrintableAscii(byte)
+            );
+            assert_eq!(
+                Str0255Owned::try_from(payload).unwrap_err(),
+                Error::NonPrintableAscii(byte)
+            );
+
+            let mut wire = vec![payload.len() as u8, payload[0], payload[1], payload[2]];
+            assert_eq!(
+                from_bytes::<Test>(&mut wire[..]).unwrap_err(),
+                Error::NonPrintableAscii(byte)
+            );
+            assert_eq!(
+                Str0255Owned::from_bytes_(&mut wire.clone()[..]).unwrap_err(),
+                Error::NonPrintableAscii(byte)
+            );
+        }
+
+        // Valid UTF-8 above ASCII (e.g. 'é') and ASCII control characters must fail.
+        for s in ["\0", "\t", "\n", "\r", "\x1f", "\x7f", "café", "miner🚀"] {
+            assert!(matches!(
+                Str0255::try_from(s),
+                Err(Error::NonPrintableAscii(_))
+            ));
+            assert!(matches!(
+                Str0255Owned::try_from(s),
+                Err(Error::NonPrintableAscii(_))
+            ));
+            assert!(matches!(
+                Str0255Owned::try_from(s.to_owned()),
+                Err(Error::NonPrintableAscii(_))
+            ));
+        }
+
+        // B0255 must still allow arbitrary non-ASCII/control bytes.
+        let raw = [0x00u8, 0x0A, 0x7F, 0xFF];
+        assert_eq!(B0255::try_from(raw.as_slice()).unwrap().as_bytes(), &raw);
+    }
+
+    #[test]
+    fn enforces_max_length_before_ascii_scan() {
+        let oversized = vec![0xFFu8; 256];
+        assert!(matches!(
+            Str0255::try_from(oversized.as_slice()),
+            Err(Error::ValueExceedsMaxSize(false, 1, 1, 255, _, 256))
+        ));
+    }
+}

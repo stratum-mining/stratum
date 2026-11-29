@@ -71,7 +71,7 @@ impl fmt::Display for UpdateChannelError<'_> {
             f,
             "UpdateChannelError(channel_id={}, error_code={})",
             self.channel_id,
-            self.error_code.as_utf8_or_hex()
+            self.error_code.as_str()
         )
     }
 }
@@ -82,7 +82,7 @@ impl fmt::Display for UpdateChannelErrorOwned {
             f,
             "UpdateChannelError(channel_id={}, error_code={})",
             self.channel_id,
-            self.error_code.as_utf8_or_hex()
+            self.error_code.as_str()
         )
     }
 }
