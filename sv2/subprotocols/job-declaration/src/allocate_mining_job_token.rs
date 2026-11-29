@@ -6,9 +6,8 @@ use core::convert::TryInto;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct AllocateMiningJobToken<'decoder> {
-    /// Unconstrained sequence of bytes. Whatever is needed by the JDS to
-    /// identify/authenticate the client. Additional restrictions can be imposed by the
-    /// JDS. It is highly recommended that UTF-8 encoding is used.
+    /// Whatever is needed by the JDS to identify/authenticate the client. Additional
+    /// restrictions can be imposed by the JDS.
     pub user_identifier: Str0255<'decoder>,
     /// A unique identifier for pairing the response/request.
     pub request_id: u32,
@@ -19,7 +18,7 @@ impl fmt::Display for AllocateMiningJobToken<'_> {
         write!(
             f,
             "AllocateMiningJobToken(user_identifier: {}, request_id: {})",
-            self.user_identifier.as_utf8_or_hex(),
+            self.user_identifier.as_str(),
             self.request_id
         )
     }
@@ -30,7 +29,7 @@ impl fmt::Display for AllocateMiningJobTokenOwned {
         write!(
             f,
             "AllocateMiningJobToken(user_identifier: {}, request_id: {})",
-            self.user_identifier.as_utf8_or_hex(),
+            self.user_identifier.as_str(),
             self.request_id
         )
     }

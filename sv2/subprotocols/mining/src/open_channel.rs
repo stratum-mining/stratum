@@ -14,13 +14,10 @@ pub struct OpenStandardMiningChannel<'decoder> {
     ///
     /// The value must be connection-wide unique and is not interpreted by the upstream.
     pub request_id: u32,
-    /// Unconstrained sequence of bytes.
-    ///
     /// Whatever is needed by upstream role to identify/authenticate the downstream, e.g.
     /// “test.worker1”.
     ///
-    /// Additional restrictions can be imposed by the upstream role (e.g. a pool). It is highly
-    /// recommended to use UTF-8 encoding.
+    /// Additional restrictions can be imposed by the upstream role (e.g. a pool).
     pub user_identity: Str0255<'decoder>,
     /// Expected hash rate of the device (or cumulative hashrate on the channel if multiple devices
     /// are connected downstream) in h/s.
@@ -42,7 +39,7 @@ impl fmt::Display for OpenStandardMiningChannel<'_> {
             f,
             "OpenStandardMiningChannel(request_id: {}, user_identity: {}, nominal_hash_rate: {}, max_target: {})",
             self.request_id,
-            self.user_identity.as_utf8_or_hex(),
+            self.user_identity.as_str(),
             self.nominal_hash_rate,
             self.max_target
         )
@@ -55,7 +52,7 @@ impl fmt::Display for OpenStandardMiningChannelOwned {
             f,
             "OpenStandardMiningChannel(request_id: {}, user_identity: {}, nominal_hash_rate: {}, max_target: {})",
             self.request_id,
-            self.user_identity.as_utf8_or_hex(),
+            self.user_identity.as_str(),
             self.nominal_hash_rate,
             self.max_target
         )
@@ -168,13 +165,10 @@ pub struct OpenExtendedMiningChannel<'decoder> {
     ///
     /// The value must be connection-wide unique and is not interpreted by the upstream.
     pub request_id: u32,
-    /// Unconstrained sequence of bytes.
-    ///
     /// Whatever is needed by upstream role to identify/authenticate the downstream, e.g.
     /// “name.worker1”.
     ///
-    /// Additional restrictions can be imposed by the upstream role (e.g. a pool). It is highly
-    /// recommended to use UTF-8 encoding.
+    /// Additional restrictions can be imposed by the upstream role (e.g. a pool).
     pub user_identity: Str0255<'decoder>,
     /// Expected hash rate of the device (or cumulative hashrate on the channel if multiple devices
     /// are connected downstream) in h/s.
@@ -198,7 +192,7 @@ impl fmt::Display for OpenExtendedMiningChannel<'_> {
             f,
             "OpenExtendedMiningChannel(request_id: {}, user_identity: {}, nominal_hash_rate: {}, max_target: {}, min_extranonce_size: {})",
             self.request_id,
-            self.user_identity.as_utf8_or_hex(),
+            self.user_identity.as_str(),
             self.nominal_hash_rate,
             self.max_target,
             self.min_extranonce_size
@@ -212,7 +206,7 @@ impl fmt::Display for OpenExtendedMiningChannelOwned {
             f,
             "OpenExtendedMiningChannel(request_id: {}, user_identity: {}, nominal_hash_rate: {}, max_target: {}, min_extranonce_size: {})",
             self.request_id,
-            self.user_identity.as_utf8_or_hex(),
+            self.user_identity.as_str(),
             self.nominal_hash_rate,
             self.max_target,
             self.min_extranonce_size
@@ -315,7 +309,7 @@ impl fmt::Display for OpenMiningChannelError<'_> {
             f,
             "OpenMiningChannelError(request_id: {}, error_code: {})",
             self.request_id,
-            self.error_code.as_utf8_or_hex()
+            self.error_code.as_str()
         )
     }
 }
@@ -326,7 +320,7 @@ impl fmt::Display for OpenMiningChannelErrorOwned {
             f,
             "OpenMiningChannelError(request_id: {}, error_code: {})",
             self.request_id,
-            self.error_code.as_utf8_or_hex()
+            self.error_code.as_str()
         )
     }
 }
@@ -400,6 +394,14 @@ mod tests {
         result
     }
 
+    fn printable_ascii_from_arbitrary(s: String) -> String {
+        s.bytes()
+            .filter(|b| matches!(b, 0x20..=0x7e))
+            .take(255)
+            .map(char::from)
+            .collect()
+    }
+
     // *** OPEN STANDARD MINING CHANNEL ***
     #[quickcheck_macros::quickcheck]
     fn test_open_standard_mining_channel_fns(
@@ -409,6 +411,7 @@ mod tests {
         max_target: Vec<u8>,
         new_request_id: u32,
     ) -> bool {
+        let user_identity = printable_ascii_from_arbitrary(user_identity);
         let max_target: [u8; 32] = from_arbitrary_vec_to_array(max_target);
         let mut osmc = OpenStandardMiningChannel {
             request_id,
@@ -457,6 +460,7 @@ mod tests {
         max_target: Vec<u8>,
         min_extranonce_size: u16,
     ) -> bool {
+        let user_identity = printable_ascii_from_arbitrary(user_identity);
         let max_target: [u8; 32] = from_arbitrary_vec_to_array(max_target);
         let oemc = OpenExtendedMiningChannel {
             request_id,
