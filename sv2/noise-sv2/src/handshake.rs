@@ -43,6 +43,27 @@ use secp256k1::{
 };
 use zeroize::Zeroize;
 
+pub(crate) struct SecretKeyGuard(SecretKey);
+
+impl SecretKeyGuard {
+    #[inline]
+    pub(crate) fn new(key: SecretKey) -> Self {
+        Self(key)
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> SecretKey {
+        self.0
+    }
+}
+
+impl Drop for SecretKeyGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.non_secure_erase();
+    }
+}
+
 // Represents the operations needed during a Noise protocol handshake.
 //
 // The [`HandshakeOp`] trait defines the necessary functions for managing the state and
