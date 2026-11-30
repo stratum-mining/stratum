@@ -40,7 +40,7 @@ use zeroize::Zeroize;
 use crate::{
     cipher_state::{Cipher, CipherState},
     error::Error,
-    handshake::HandshakeOp,
+    handshake::{HandshakeOp, SecretKeyGuard},
     signature_message::SignatureNoiseMessage,
     AeadError, NoiseEngine, ELLSWIFT_ENCODING_SIZE, ENCRYPTED_ELLSWIFT_ENCODING_SIZE,
     ENCRYPTED_SIGNATURE_NOISE_MESSAGE_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE,
@@ -287,8 +287,7 @@ impl Responder {
 
         // 4.5.2.1 Responder
         let mut out = [0; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE];
-        let keypair = self.e;
-        let elligatorswitf_ours_ephemeral = ElligatorSwift::from_pubkey(keypair.public_key());
+        let elligatorswitf_ours_ephemeral = ElligatorSwift::from_pubkey(self.e.public_key());
         let elligatorswift_ours_ephemeral_serialized = elligatorswitf_ours_ephemeral.to_array();
         out[..ELLSWIFT_ENCODING_SIZE]
             .copy_from_slice(&elligatorswift_ours_ephemeral_serialized[..ELLSWIFT_ENCODING_SIZE]);
@@ -300,17 +299,18 @@ impl Responder {
         Self::mix_hash(self, &elligatorswift_ours_ephemeral_serialized);
 
         // 4. calls `MixKey(ECDH(e.private_key, re.public_key))`
-        let e_private_key = keypair.secret_key();
+        let e_private_key = SecretKeyGuard::new(self.e.secret_key());
         let elligatorswift_theirs_ephemeral =
             ElligatorSwift::from_array(elligatorswift_theirs_ephemeral_serialized);
         let mut ecdh_ephemeral = ElligatorSwift::shared_secret(
             elligatorswift_theirs_ephemeral,
             elligatorswitf_ours_ephemeral,
-            e_private_key,
+            e_private_key.key(),
             secp256k1::ellswift::ElligatorSwiftParty::B,
             None,
         )
         .to_secret_bytes();
+        drop(e_private_key);
         Self::mix_key(self, &ecdh_ephemeral);
         ecdh_ephemeral.zeroize();
 
@@ -328,15 +328,16 @@ impl Responder {
         // note: 64+16+64 = 144
 
         // 6. calls `MixKey(ECDH(s.private_key, re.public_key))`
-        let s_private_key = self.s.secret_key();
+        let s_private_key = SecretKeyGuard::new(self.s.secret_key());
         let mut ecdh_static = ElligatorSwift::shared_secret(
             elligatorswift_theirs_ephemeral,
             elligatorswift_ours_static,
-            s_private_key,
+            s_private_key.key(),
             secp256k1::ellswift::ElligatorSwiftParty::B,
             None,
         )
         .to_secret_bytes();
+        drop(s_private_key);
         Self::mix_key(self, &ecdh_static[..]);
         ecdh_static.zeroize();
 
