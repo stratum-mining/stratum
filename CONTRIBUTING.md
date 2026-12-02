@@ -21,6 +21,7 @@ All types of contributions are encouraged and valued. See the [Table of Contents
 - [I Want To Contribute](#i-want-to-contribute)
   - [Project Structure](#project-structure)
   - [Contribution workflow](#contribution-workflow)
+  - [Changes that break sv2-apps](#changes-that-break-sv2-apps)
   - [Versioning and public dependencies](#versioning-and-public-dependencies)
   - [Your First Code Contribution](#your-first-code-contribution)
   
@@ -110,6 +111,22 @@ The SRI project follows an open contributor model, where anyone is welcome to co
 7. **Merge and Close**
 
     Once your pull request has been approved and all discussions have been resolved, a project maintainer will merge your changes into the `main` branch. Your contribution will then be officially part of the project. The pull request will be closed, marking the completion of your contribution.
+
+### Changes that break sv2-apps
+
+[`sv2-apps`](https://github.com/stratum-mining/sv2-apps) builds against the `main` branch of this repository, through the `stratum-core` crate. The Integration Tests workflow runs the `sv2-apps` integration tests against every PR opened here, so a PR that breaks an API `sv2-apps` uses fails Integration Tests until it is paired with a companion PR on `sv2-apps`:
+
+1. Open a companion PR on `sv2-apps` that adapts the applications to your change. It needs a temporary commit that builds `stratum-core` from your branch; see [Companion PRs for stratum changes](https://github.com/stratum-mining/sv2-apps/blob/main/CONTRIBUTING.md#companion-prs-for-stratum-changes) on the `sv2-apps` contributing guide.
+2. Add the following line to the description of your PR here, written exactly like this, with the number of the companion PR:
+
+    ```
+    companion https://github.com/stratum-mining/sv2-apps/pull/<number>
+    ```
+
+    Integration Tests searches the PR description for this line and runs the integration tests of that PR. Without it, or with any other wording, it runs the ones on `sv2-apps` `main`, which do not build against your change. Adding or changing the line re-runs the tests. A push to the companion PR does not, so push here again or ask a maintainer to re-run the job. An edit of the description that leaves the line as it is starts a run that skips the tests and still reports success, so that run is not a result.
+3. Add the reciprocal line, `companion https://github.com/stratum-mining/stratum/pull/<number>`, to the description of the companion PR.
+
+Integration Tests has to pass on both PRs before either of them is merged. A run here that started before the last push to the companion PR does not count. The PR here is merged first. The temporary commit is then dropped from the companion PR and its `Cargo.lock` is updated to the new `main` of this repository, and the companion PR is merged right after.
 
 ### Versioning and public dependencies
 
