@@ -14,9 +14,9 @@ While `stratum` contains low-level libraries, [`sv2-apps`](https://github.com/st
 
 As a consequence, any breaking changes into APIs coming from `stratum` need to be reflected in `sv2-apps`. Github CI enforces this cross-repo atomic coherence via the Integration Tests workflow.
 
-In order to get Integration Tests to pass, PRs that introduce breaking changes to `stratum` always need a companion PR in `sv2-apps`. The companion PRs are linked together via the `companion` keyword in their PR descriptions.
+In order to get Integration Tests to pass, PRs that introduce breaking changes to `stratum` always need a companion PR in `sv2-apps`. The companion PRs are linked together by a `companion <URL of the other PR>` line in each PR description. The line has to be written exactly like that: the Integration Tests workflow on `stratum` reads it to find the companion PR. `CONTRIBUTING.md` has the full procedure.
 
-PRs on `sv2-apps` always need a temporary commit that replaces `stratum-core` dependency from `main`'s HEAD with the contributor's fork of `stratum`. This temporary commit is only used to get Integration Tests to pass, and its commit message should always make that explicitly clear. After the `stratum` PR is merged, the temporary commit is dropped and `stratum-core` is updated `stratum`'s new `main` HEAD. This coordination is delicate and requires human supervision to avoid accidents.
+PRs on `sv2-apps` always need a temporary commit that patches `stratum-core` to the branch of the `stratum` PR. It adds a `[patch]` section to the root `Cargo.toml` and leaves the `stratum-core` dependency lines as they are; `CONTRIBUTING.md` on `sv2-apps` has the exact shape. This temporary commit is only used to get Integration Tests to pass, and its commit message should always make that explicitly clear. After the `stratum` PR is merged, the temporary commit is dropped and `stratum-core` is updated to `stratum`'s new `main` HEAD. This coordination is delicate and requires human supervision to avoid accidents.
 
 For local development, `sv2-apps` has a `scripts/cross-repo.sh` script that allows an automated workflow for updating `sv2-apps` with the corresponding changes from `stratum`.
 
