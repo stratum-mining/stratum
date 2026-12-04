@@ -75,7 +75,7 @@ fn bench_noise_handshake(c: &mut Criterion) {
             let second_message_bytes: [u8; noise_sv2::INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] =
                 second_message.payload().try_into().unwrap();
 
-            let sender_transport = sender.step_2(second_message_bytes).unwrap();
+            let (sender_transport, _certificate) = sender.step_2(second_message_bytes).unwrap();
             black_box((sender_transport, receiver_transport));
         })
     });

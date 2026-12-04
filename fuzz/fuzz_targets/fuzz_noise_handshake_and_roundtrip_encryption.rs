@@ -120,7 +120,7 @@ fuzz_target!(|input: FuzzInput| {
     // Step 2: Initiator processes responder's message, completing the handshake
     // This returns the encrypted session state on success
     let mut initiator_state = match initiator.step_2(second_message) {
-        Ok(state) => {
+        Ok((state, _certificate)) => {
             // If we used a different peer key, handshake should have failed
             if input.peer_mode == PeerMode::PeerDifferentFromResponder {
                 panic!(

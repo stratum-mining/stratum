@@ -215,7 +215,7 @@ mod tests {
         let second: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] =
             second.payload().try_into().unwrap();
 
-        let initiator_transport = initiator.step_2(second).unwrap();
+        let (initiator_transport, _certificate) = initiator.step_2(second).unwrap();
 
         let (mut initiator_enc, _) = initiator_transport.split();
         let (_, responder_dec) = responder_transport.split();

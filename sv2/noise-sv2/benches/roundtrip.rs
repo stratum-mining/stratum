@@ -11,7 +11,7 @@ fn bench_encryption_roundtrip(c: &mut Criterion) {
 
     let msg_0 = initiator.step_0().unwrap();
     let (msg_2, mut responder_transport) = responder.step_1(msg_0).unwrap();
-    let mut initiator_transport = initiator.step_2(msg_2).unwrap();
+    let (mut initiator_transport, _certificate) = initiator.step_2(msg_2).unwrap();
 
     for size in [64usize, 256, 1024, 4096] {
         c.bench_function(&format!("transport/roundtrip/{size}B"), |b| {
