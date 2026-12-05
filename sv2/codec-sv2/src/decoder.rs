@@ -81,6 +81,9 @@ pub struct WithNoise<B: IsBuffer> {
     // Size of the window the last `read_buf` returned, `0` once it is advanced or a frame step
     // ends it.
     window: usize,
+
+    // Optional application-configured maximum payload length in bytes.
+    max_payload_size: Option<usize>,
 }
 
 /// The outcome of a decode round.
@@ -238,7 +241,16 @@ impl<B: IsBuffer> WithNoise<B> {
                 ENCRYPTED_SV2_FRAME_HEADER_SIZE
             } else {
                 let header = Header::from_bytes(self.sv2_buffer.frame())?;
-                let left = header.payload_length() - (decrypted - SV2_FRAME_HEADER_SIZE);
+                let payload_len = header.payload_length();
+                if let Some(max) = self.max_payload_size {
+                    if payload_len > max {
+                        return Err(Error::PayloadTooLarge {
+                            declared: payload_len,
+                            maximum: max,
+                        });
+                    }
+                }
+                let left = payload_len - (decrypted - SV2_FRAME_HEADER_SIZE);
                 if left == 0 {
                     break;
                 }
@@ -333,7 +345,25 @@ impl WithNoise<Buffer> {
             sv2_buffer: Buffer::new(capacity),
             missing_noise_b: ENCRYPTED_SV2_FRAME_HEADER_SIZE,
             window: 0,
+            max_payload_size: None,
         }
+    }
+}
+
+#[cfg(feature = "noise_sv2")]
+impl<B: IsBuffer> WithNoise<B> {
+    /// Sets the maximum inbound SV2 frame payload length in bytes.
+    ///
+    /// When set, any frame whose header declares a payload length greater than `max_payload_size`
+    /// is rejected with [`Error::PayloadTooLarge`] as soon as the encrypted header authenticates
+    /// and decrypts, before requesting or reserving payload bytes.
+    ///
+    /// The limit applies to [`Header::payload_length`] only (excluding the 6-byte header and
+    /// Noise AEAD tags). Setting a value above the protocol maximum still enforces the protocol
+    /// maximum.
+    pub fn with_max_payload_size(mut self, max_payload_size: usize) -> Self {
+        self.max_payload_size = Some(max_payload_size);
+        self
     }
 }
 
@@ -366,6 +396,9 @@ pub struct WithoutNoise<B: IsBuffer> {
     // Size of the window the last `read_buf` returned, `0` once it is advanced or `next_frame`
     // ends it.
     window: usize,
+
+    // Optional application-configured maximum payload length in bytes.
+    max_payload_size: Option<usize>,
 }
 
 impl<B: IsBuffer> WithoutNoise<B> {
@@ -379,6 +412,19 @@ impl<B: IsBuffer> WithoutNoise<B> {
         self.window = 0;
         let len = self.buffer.len();
         let src = self.buffer.frame();
+
+        if let Some(max) = self.max_payload_size {
+            if src.len() >= Header::SIZE {
+                let header = Header::from_bytes(src)?;
+                let payload_len = header.payload_length();
+                if payload_len > max {
+                    return Err(Error::PayloadTooLarge {
+                        declared: payload_len,
+                        maximum: max,
+                    });
+                }
+            }
+        }
 
         match SerializedFrame::<B::Slice>::parse_header(src) {
             Ok(_) => {
@@ -472,7 +518,23 @@ impl WithoutNoise<Buffer> {
             buffer: Buffer::new(capacity),
             missing_b: Header::SIZE,
             window: 0,
+            max_payload_size: None,
         }
+    }
+}
+
+impl<B: IsBuffer> WithoutNoise<B> {
+    /// Sets the maximum inbound SV2 frame payload length in bytes.
+    ///
+    /// When set, any frame whose header declares a payload length greater than `max_payload_size`
+    /// is rejected with [`Error::PayloadTooLarge`] as soon as the 6-byte header is available,
+    /// before requesting or reserving payload bytes.
+    ///
+    /// The limit applies to [`Header::payload_length`] only (excluding the 6-byte header).
+    /// Setting a value above the protocol maximum still enforces the protocol maximum.
+    pub fn with_max_payload_size(mut self, max_payload_size: usize) -> Self {
+        self.max_payload_size = Some(max_payload_size);
+        self
     }
 }
 
@@ -1535,5 +1597,135 @@ mod prop_tests {
             panic!("expected the handshake message");
         };
         assert_eq!(message.payload(), &first[..]);
+    }
+
+    /// An authenticated oversized Noise header is rejected before any payload bytes are read.
+    #[cfg(feature = "noise_sv2")]
+    #[test]
+    fn noise_decoder_rejects_oversized_payload_before_reading_it() {
+        use crate::ENCRYPTED_SV2_FRAME_HEADER_SIZE;
+        use framing_sv2::SV2_FRAME_HEADER_SIZE;
+
+        let (mut sender, receiver) = make_transport_state_pair();
+        let mut header = Buffer::new(crate::DEFAULT_POOL_BUFFER_SIZE);
+        header
+            .reserve(SV2_FRAME_HEADER_SIZE)
+            .copy_from_slice(&[0x00, 0x00, 0x01, 0x01, 0x00, 0x00]);
+        header.commit(SV2_FRAME_HEADER_SIZE);
+        sender
+            .encrypt(&mut crate::state::Chunk::new(&mut header, 0))
+            .unwrap();
+        let encrypted_header = header.get_data_owned();
+        let encrypted_header: &[u8] = encrypted_header.as_ref();
+        assert_eq!(encrypted_header.len(), ENCRYPTED_SV2_FRAME_HEADER_SIZE);
+
+        let mut decoder = NoiseDecoder::new().with_max_payload_size(0);
+        let Ok(Decrypted::Incomplete(receiver)) = decoder.next_transport_frame(receiver) else {
+            panic!("expected the decoder to want an encrypted header");
+        };
+        decoder.read_buf().copy_from_slice(encrypted_header);
+        decoder.advance(encrypted_header.len()).unwrap();
+
+        assert!(matches!(
+            decoder.next_transport_frame(receiver),
+            Err(crate::Error::PayloadTooLarge {
+                declared: 1,
+                maximum: 0,
+            })
+        ));
+    }
+
+    /// A tampered encrypted header must fail authentication before its declared size is checked.
+    #[cfg(feature = "noise_sv2")]
+    #[test]
+    fn noise_decoder_authenticates_header_before_checking_payload_limit() {
+        use crate::ENCRYPTED_SV2_FRAME_HEADER_SIZE;
+        use framing_sv2::SV2_FRAME_HEADER_SIZE;
+
+        let (mut sender, receiver) = make_transport_state_pair();
+        let mut header = Buffer::new(crate::DEFAULT_POOL_BUFFER_SIZE);
+        header
+            .reserve(SV2_FRAME_HEADER_SIZE)
+            .copy_from_slice(&[0x00, 0x00, 0x01, 0x01, 0x00, 0x00]);
+        header.commit(SV2_FRAME_HEADER_SIZE);
+        sender
+            .encrypt(&mut crate::state::Chunk::new(&mut header, 0))
+            .unwrap();
+        let encrypted_header = header.get_data_owned();
+        let mut tampered_header: alloc::vec::Vec<u8> =
+            AsRef::<[u8]>::as_ref(&encrypted_header).to_vec();
+        assert_eq!(tampered_header.len(), ENCRYPTED_SV2_FRAME_HEADER_SIZE);
+        tampered_header[0] ^= 0x01;
+
+        let mut decoder = NoiseDecoder::new().with_max_payload_size(0);
+        let Ok(Decrypted::Incomplete(receiver)) = decoder.next_transport_frame(receiver) else {
+            panic!("expected the decoder to want an encrypted header");
+        };
+        decoder.read_buf().copy_from_slice(&tampered_header);
+        decoder.advance(tampered_header.len()).unwrap();
+
+        assert!(matches!(
+            decoder.next_transport_frame(receiver),
+            Err(crate::Error::AeadError(_))
+        ));
+    }
+
+    #[test]
+    fn unencrypted_decoder_accepts_payload_at_max_and_rejects_one_over() {
+        let mut encoder = Encoder::new();
+        let at_limit = MessageFrame::<TestMessage>::from_message(
+            TestMessage { value: 42 },
+            0x01,
+            0x02,
+            false,
+        )
+        .unwrap();
+        let encoded_at_limit = encoder.encode(at_limit).unwrap();
+        let encoded_at_limit: &[u8] = encoded_at_limit.as_ref();
+        let payload_len = encoded_at_limit.len() - Header::SIZE;
+
+        let mut decoder = Decoder::new().with_max_payload_size(payload_len);
+        let mut frame = decode_frame(&mut decoder, encoded_at_limit, None).unwrap();
+        assert_eq!(frame.payload().len(), payload_len);
+
+        // One byte over: feed only the 6-byte header and expect immediate rejection.
+        let mut over_header = [0u8; Header::SIZE];
+        over_header.copy_from_slice(&encoded_at_limit[..Header::SIZE]);
+        let over_len = (payload_len + 1) as u32;
+        over_header[3..6].copy_from_slice(&over_len.to_le_bytes()[..3]);
+
+        let mut decoder = Decoder::new().with_max_payload_size(payload_len);
+        decoder.read_buf()[..Header::SIZE].copy_from_slice(&over_header);
+        decoder.advance(Header::SIZE).unwrap();
+        assert_eq!(
+            decoder.next_frame().unwrap_err(),
+            crate::Error::PayloadTooLarge {
+                declared: payload_len + 1,
+                maximum: payload_len,
+            }
+        );
+    }
+
+    #[test]
+    fn unencrypted_decoder_zero_max_payload_size() {
+        // 0-byte payload header
+        let header_zero = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let mut decoder = Decoder::new().with_max_payload_size(0);
+        decoder.read_buf()[..Header::SIZE].copy_from_slice(&header_zero);
+        decoder.advance(Header::SIZE).unwrap();
+        assert!(matches!(decoder.next_frame(), Ok(Decoded::Frame(_))));
+
+        // 1-byte payload header rejected immediately from header alone
+        let header_one = [0x00, 0x00, 0x01, 0x01, 0x00, 0x00];
+        let mut decoder = Decoder::new().with_max_payload_size(0);
+        decoder.read_buf()[..Header::SIZE].copy_from_slice(&header_one);
+        decoder.advance(Header::SIZE).unwrap();
+        assert_eq!(
+            decoder.next_frame().unwrap_err(),
+            crate::Error::PayloadTooLarge {
+                declared: 1,
+                maximum: 0,
+            }
+        );
     }
 }

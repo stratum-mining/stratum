@@ -45,6 +45,18 @@ pub enum Error {
         /// The size of the window the last `read_buf` returned, or `0` if none is open.
         window: usize,
     },
+
+    /// The declared frame payload length exceeds the decoder's configured maximum.
+    ///
+    /// Treat this error as terminal for the decoder and connection. A plain decoder retains the
+    /// rejected header in its buffer, while a Noise decoder consumes its transport state on error.
+    /// Drop the decoder and close the connection; do not retry frame processing on the same stream.
+    PayloadTooLarge {
+        /// The payload length declared in the frame header.
+        declared: usize,
+        /// The maximum payload length configured on the decoder.
+        maximum: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -69,6 +81,12 @@ impl fmt::Display for Error {
             }
             ReadBeyondWindow { read, window } => {
                 write!(f, "Reported {read} bytes read into a window of {window}")
+            }
+            PayloadTooLarge { declared, maximum } => {
+                write!(
+                    f,
+                    "Declared payload length {declared} exceeds maximum {maximum}"
+                )
             }
         }
     }
