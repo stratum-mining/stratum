@@ -203,7 +203,7 @@ impl fmt::Display for HexPrefix<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use alloc::{format, string::ToString, vec};
 
     #[test]
     fn test_tlv_struct_encode_decode() {
@@ -307,5 +307,26 @@ mod tests {
                 actual: 4,
             })
         );
+    }
+
+    #[test]
+    fn test_tlv_display_and_debug_print_a_bounded_hex_value() {
+        let tlv = Tlv::new(0x0002, 0x01, b"a\nb".to_vec()).unwrap();
+        assert_eq!(
+            tlv.to_string(),
+            "Tlv(ext=0x0002, field=0x01, len=3, value=0x610a62)"
+        );
+
+        let tlv = Tlv::new(0x0002, 0x01, vec![0xab; u16::MAX as usize]).unwrap();
+        let truncated = (u16::MAX as usize - MAX_DISPLAY_BYTES) * 2;
+        let value = format!(
+            "0x{}…<truncated {truncated} chars>",
+            "ab".repeat(MAX_DISPLAY_BYTES)
+        );
+        assert_eq!(
+            tlv.to_string(),
+            format!("Tlv(ext=0x0002, field=0x01, len=65535, value={value})")
+        );
+        assert!(format!("{tlv:?}").ends_with(&format!("length: 65535, value: {value} }}")));
     }
 }
