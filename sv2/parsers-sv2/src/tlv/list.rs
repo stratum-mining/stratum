@@ -333,6 +333,20 @@ mod tests {
     }
 
     #[test]
+    fn test_tlv_list_for_extensions_bounds_the_fields_of_an_extension() {
+        let field = Tlv::new(0x0002, 0x01, vec![]).unwrap().encode().unwrap();
+
+        let buffer = field.repeat(256);
+        let tlvs = TlvList::from_bytes(&buffer).for_extensions(&[0x0002]);
+        assert_eq!(tlvs.unwrap().len(), 256);
+
+        let buffer = field.repeat(257);
+        let list = TlvList::from_bytes(&buffer);
+        assert_eq!(list.for_extensions(&[0x0002]), Err(TlvError::TooManyFields));
+        assert_eq!(list.for_extensions(&[0x0003]), Ok(vec![]));
+    }
+
+    #[test]
     fn test_tlv_list_empty() {
         let list = TlvList::from_bytes(&[] as &[u8]);
         let tlvs = list.to_vec();

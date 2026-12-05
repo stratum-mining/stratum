@@ -2926,6 +2926,25 @@ mod test {
         ));
     }
 
+    #[test]
+    fn fields_of_negotiated_extensions_are_bounded() {
+        let field = Tlv::new(0x0002, 0x01, vec![]).unwrap().encode().unwrap();
+
+        let (header, mut payload) = frame_with_tlv_suffix(&field.repeat(256));
+        let (_, tlvs) = parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]).unwrap();
+        assert_eq!(tlvs.unwrap().len(), 256);
+
+        let (header, mut payload) = frame_with_tlv_suffix(&field.repeat(257));
+        assert!(matches!(
+            parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]),
+            Err(ParserError::TlvError(TlvError::TooManyFields))
+        ));
+
+        let (header, mut payload) = frame_with_tlv_suffix(&field.repeat(257));
+        let (_, tlvs) = parse_message_frame_with_tlvs(header, &mut payload, &[0x0003]).unwrap();
+        assert_eq!(tlvs, None);
+    }
+
     fn message_serialization_check(message: AnyMessage<'_>, expected_result: &[u8]) {
         let frame = StdFrame::try_from(message).unwrap();
         let encoded_frame_length = frame.encoded_length();
