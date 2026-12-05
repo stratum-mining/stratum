@@ -701,9 +701,10 @@ impl AnyMessage<'_> {
 ///
 /// # Errors
 ///
-/// Returns [`ParserError::TlvError`] if a TLV field declares more bytes than the payload has
-/// left, whether or not its extension is negotiated. With an empty `negotiated_extensions` no
-/// TLV field is checked.
+/// Returns [`ParserError::TlvError`] if the bytes following the message are not a sequence of
+/// complete TLV fields, whether or not their extensions are negotiated, and if the frame carries
+/// more than 256 fields per negotiated extension, the number of field types an extension can
+/// define. With an empty `negotiated_extensions` no TLV field is checked.
 ///
 /// Returns [`ParserError::PayloadLengthMismatch`] if the payload is not exactly as long as the
 /// header declares, and [`ParserError::ChannelBitMismatch`] if the header's channel_msg bit
@@ -716,31 +717,15 @@ pub fn parse_message_frame_with_tlvs<'a>(
     if negotiated_extensions.is_empty() {
         return Ok(((header, payload).try_into()?, None));
     }
-    let raw_payload = payload.to_vec();
-    let message: AnyMessage<'a> = (header, payload).try_into()?;
-    let message_size = message.get_size();
-    let tlvs = extract_tlv_fields(&raw_payload, message_size, negotiated_extensions)?;
-    Ok((message, tlvs))
-}
-
-/// Internal helper to extract TLV fields from the remaining payload bytes.
-fn extract_tlv_fields(
-    raw_payload: &[u8],
-    message_size: usize,
-    negotiated_extensions: &[u16],
-) -> Result<Option<Vec<Tlv>>, ParserError> {
-    let Some(remainder) = raw_payload.get(message_size..) else {
-        return Ok(None);
-    };
-
-    let mut tlvs = Vec::new();
-    for tlv in TlvList::from_bytes(remainder).iter() {
-        let tlv = tlv?;
-        if negotiated_extensions.contains(&tlv.r#type.extension_type) {
-            tlvs.push(tlv);
-        }
-    }
-    Ok((!tlvs.is_empty()).then_some(tlvs))
+    // The message borrows the whole payload, so it is decoded once to learn where the TLV fields
+    // start and again to be returned.
+    let message_size = AnyMessage::try_from((header, &mut *payload))?.get_size();
+    let tlv_bytes = payload.get(message_size..).unwrap_or_default();
+    let tlvs = TlvList::from_bytes(tlv_bytes).for_extensions(negotiated_extensions)?;
+    Ok((
+        (header, payload).try_into()?,
+        (!tlvs.is_empty()).then_some(tlvs),
+    ))
 }
 
 /// A trait that every Sv2 message parser must implement.
@@ -1986,7 +1971,11 @@ impl<'a> TryFrom<(u16, u8, &'a mut [u8])> for Extensions<'a> {
                     }
                 }
             }
-            _ => Err(ParserError::UnexpectedMessage(msg_type)),
+            // This extension only adds TLV fields to other messages.
+            EXTENSION_TYPE_WORKER_HASHRATE_TRACKING => {
+                Err(ParserError::UnexpectedMessage(msg_type))
+            }
+            _ => Err(ParserError::UnknownExtension(extension_type)),
         }
     }
 }
@@ -2864,6 +2853,28 @@ mod test {
     }
 
     #[test]
+    fn unknown_extension_is_told_apart_from_an_unexpected_message() {
+        for (extension_type, negotiated) in [(0x0003u16, &[][..]), (0x8003, &[0x0002][..])] {
+            let ext = extension_type.to_le_bytes();
+            let header = Header::from_bytes(&[ext[0], ext[1], 0x00, 0, 0, 0]).unwrap();
+            assert!(matches!(
+                parse_message_frame_with_tlvs(header, &mut [], negotiated),
+                Err(ParserError::UnknownExtension(0x0003))
+            ));
+        }
+
+        // Known extensions: no such message in 0x0001, no message at all in 0x0002.
+        for (extension_type, message_type) in [(0x0001u16, 0x7f), (0x0002, 0x00)] {
+            let ext = extension_type.to_le_bytes();
+            let header = Header::from_bytes(&[ext[0], ext[1], message_type, 0, 0, 0]).unwrap();
+            assert!(matches!(
+                parse_message_frame_with_tlvs(header, &mut [], &[]),
+                Err(ParserError::UnexpectedMessage(m)) if m == message_type
+            ));
+        }
+    }
+
+    #[test]
     fn truncated_tlv_rejects_the_frame() {
         let (header, mut payload) = frame_with_tlv_suffix(&TRUNCATED_TLV);
 
@@ -2928,6 +2939,35 @@ mod test {
 
         let (header, mut payload) = frame_with_tlv_suffix(&unnegotiated.encode().unwrap());
         let (_, tlvs) = parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]).unwrap();
+        assert_eq!(tlvs, None);
+    }
+
+    #[test]
+    fn partial_tlv_header_rejects_the_frame() {
+        let (header, mut payload) = frame_with_tlv_suffix(&[0x02, 0x00, 0x01]);
+
+        assert!(matches!(
+            parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]),
+            Err(ParserError::TlvError(TlvError::BufferTooShort(3, 5)))
+        ));
+    }
+
+    #[test]
+    fn fields_of_negotiated_extensions_are_bounded() {
+        let field = Tlv::new(0x0002, 0x01, vec![]).unwrap().encode().unwrap();
+
+        let (header, mut payload) = frame_with_tlv_suffix(&field.repeat(256));
+        let (_, tlvs) = parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]).unwrap();
+        assert_eq!(tlvs.unwrap().len(), 256);
+
+        let (header, mut payload) = frame_with_tlv_suffix(&field.repeat(257));
+        assert!(matches!(
+            parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]),
+            Err(ParserError::TlvError(TlvError::TooManyFields))
+        ));
+
+        let (header, mut payload) = frame_with_tlv_suffix(&field.repeat(257));
+        let (_, tlvs) = parse_message_frame_with_tlvs(header, &mut payload, &[0x0003]).unwrap();
         assert_eq!(tlvs, None);
     }
 

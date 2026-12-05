@@ -32,6 +32,10 @@ pub trait HandleJobDeclarationMessagesFromServerOwnedSync {
     ///
     /// This method parses the raw frame, extracts any TLV extension data, and delegates
     /// to `handle_job_declaration_message_from_server` with the parsed message and TLV fields.
+    ///
+    /// A frame that cannot be parsed is reported through [`HandlerErrorType::parse_error`]. The
+    /// error tells why, and not every reason is a failure: a frame with an unknown extension type
+    /// is one of them, and the Sv2 specification has such a frame ignored.
     fn handle_job_declaration_message_frame_from_server(
         &mut self,
         server_id: Option<usize>,
@@ -158,6 +162,10 @@ pub trait HandleJobDeclarationMessagesFromServerOwnedAsync {
     ///
     /// This method parses the raw frame, extracts any TLV extension data, and delegates
     /// to `handle_job_declaration_message_from_server` with the parsed message and TLV fields.
+    ///
+    /// A frame that cannot be parsed is reported through [`HandlerErrorType::parse_error`]. The
+    /// error tells why, and not every reason is a failure: a frame with an unknown extension type
+    /// is one of them, and the Sv2 specification has such a frame ignored.
     async fn handle_job_declaration_message_frame_from_server(
         &mut self,
         server_id: Option<usize>,
@@ -293,6 +301,10 @@ pub trait HandleJobDeclarationMessagesFromClientOwnedSync {
     ///
     /// This method parses the raw frame, extracts any TLV extension data, and delegates
     /// to `handle_job_declaration_message_from_client` with the parsed message and TLV fields.
+    ///
+    /// A frame that cannot be parsed is reported through [`HandlerErrorType::parse_error`]. The
+    /// error tells why, and not every reason is a failure: a frame with an unknown extension type
+    /// is one of them, and the Sv2 specification has such a frame ignored.
     fn handle_job_declaration_message_frame_from_client(
         &mut self,
         client_id: Option<usize>,
@@ -415,6 +427,10 @@ pub trait HandleJobDeclarationMessagesFromClientOwnedAsync {
     ///
     /// This method parses the raw frame, extracts any TLV extension data, and delegates
     /// to `handle_job_declaration_message_from_client` with the parsed message and TLV fields.
+    ///
+    /// A frame that cannot be parsed is reported through [`HandlerErrorType::parse_error`]. The
+    /// error tells why, and not every reason is a failure: a frame with an unknown extension type
+    /// is one of them, and the Sv2 specification has such a frame ignored.
     async fn handle_job_declaration_message_frame_from_client(
         &mut self,
         client_id: Option<usize>,
