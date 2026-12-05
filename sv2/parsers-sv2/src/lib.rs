@@ -716,25 +716,21 @@ pub fn parse_message_frame_with_tlvs<'a>(
     if negotiated_extensions.is_empty() {
         return Ok(((header, payload).try_into()?, None));
     }
-    let raw_payload = payload.to_vec();
-    let message: AnyMessage<'a> = (header, payload).try_into()?;
-    let message_size = message.get_size();
-    let tlvs = extract_tlv_fields(&raw_payload, message_size, negotiated_extensions)?;
-    Ok((message, tlvs))
+    // The message borrows the whole payload, so it is decoded once to learn where the TLV fields
+    // start and again to be returned.
+    let message_size = AnyMessage::try_from((header, &mut *payload))?.get_size();
+    let tlv_bytes = payload.get(message_size..).unwrap_or_default();
+    let tlvs = extract_tlv_fields(tlv_bytes, negotiated_extensions)?;
+    Ok(((header, payload).try_into()?, tlvs))
 }
 
-/// Internal helper to extract TLV fields from the remaining payload bytes.
+/// Internal helper to extract TLV fields from the bytes following the message.
 fn extract_tlv_fields(
-    raw_payload: &[u8],
-    message_size: usize,
+    tlv_bytes: &[u8],
     negotiated_extensions: &[u16],
 ) -> Result<Option<Vec<Tlv>>, ParserError> {
-    let Some(remainder) = raw_payload.get(message_size..) else {
-        return Ok(None);
-    };
-
     let mut tlvs = Vec::new();
-    for tlv in TlvList::from_bytes(remainder).iter() {
+    for tlv in TlvList::from_bytes(tlv_bytes).iter() {
         let tlv = tlv?;
         if negotiated_extensions.contains(&tlv.r#type.extension_type) {
             tlvs.push(tlv);
