@@ -1971,7 +1971,11 @@ impl<'a> TryFrom<(u16, u8, &'a mut [u8])> for Extensions<'a> {
                     }
                 }
             }
-            _ => Err(ParserError::UnexpectedMessage(msg_type)),
+            // This extension only adds TLV fields to other messages.
+            EXTENSION_TYPE_WORKER_HASHRATE_TRACKING => {
+                Err(ParserError::UnexpectedMessage(msg_type))
+            }
+            _ => Err(ParserError::UnknownExtension(extension_type)),
         }
     }
 }
