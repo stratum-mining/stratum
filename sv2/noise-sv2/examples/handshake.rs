@@ -72,7 +72,7 @@ fn main() {
         .expect("Responder failed second step of handshake");
 
     #[cfg(feature = "std")]
-    let mut initiator_state = initiator
+    let (mut initiator_state, _certificate) = initiator
         .step_2(second_message)
         .expect("Initiator failed third step of handshake");
     #[cfg(not(feature = "std"))]
@@ -81,7 +81,7 @@ fn main() {
         .unwrap()
         .as_secs() as u32;
     #[cfg(not(feature = "std"))]
-    let mut initiator_state = initiator
+    let (mut initiator_state, _certificate) = initiator
         .step_2_with_now(second_message, now)
         .expect("Initiator failed third step of handshake");
 

@@ -83,7 +83,7 @@ mod noise {
         let msg1: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] =
             msg1.payload().try_into().unwrap();
 
-        let initiator_transport = initiator.step_2(msg1).unwrap();
+        let (initiator_transport, _certificate) = initiator.step_2(msg1).unwrap();
 
         let (initiator_enc, _) = initiator_transport.split();
         let (_, responder_dec) = responder_transport.split();

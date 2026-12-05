@@ -131,7 +131,7 @@ fn main() {
         .expect("Handshake remote invlaid message");
 
     #[cfg(feature = "std")]
-    let sender_transport = sender
+    let (sender_transport, _certificate) = sender
         .step_2(second_message)
         .expect("Initiator failed third step of handshake");
     #[cfg(not(feature = "std"))]
@@ -140,7 +140,7 @@ fn main() {
         .unwrap()
         .as_secs() as u32;
     #[cfg(not(feature = "std"))]
-    let sender_transport = sender
+    let (sender_transport, _certificate) = sender
         .step_2_with_now(second_message, now)
         .expect("Initiator failed third step of handshake");
 
