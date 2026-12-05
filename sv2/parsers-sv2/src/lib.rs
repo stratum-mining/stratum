@@ -702,8 +702,9 @@ impl AnyMessage<'_> {
 /// # Errors
 ///
 /// Returns [`ParserError::TlvError`] if the bytes following the message are not a sequence of
-/// complete TLV fields, whether or not their extensions are negotiated. With an empty
-/// `negotiated_extensions` no TLV field is checked.
+/// complete TLV fields, whether or not their extensions are negotiated, and if the frame carries
+/// more than 256 fields per negotiated extension, the number of field types an extension can
+/// define. With an empty `negotiated_extensions` no TLV field is checked.
 ///
 /// Returns [`ParserError::PayloadLengthMismatch`] if the payload is not exactly as long as the
 /// header declares, and [`ParserError::ChannelBitMismatch`] if the header's channel_msg bit
@@ -720,23 +721,11 @@ pub fn parse_message_frame_with_tlvs<'a>(
     // start and again to be returned.
     let message_size = AnyMessage::try_from((header, &mut *payload))?.get_size();
     let tlv_bytes = payload.get(message_size..).unwrap_or_default();
-    let tlvs = extract_tlv_fields(tlv_bytes, negotiated_extensions)?;
-    Ok(((header, payload).try_into()?, tlvs))
-}
-
-/// Internal helper to extract TLV fields from the bytes following the message.
-fn extract_tlv_fields(
-    tlv_bytes: &[u8],
-    negotiated_extensions: &[u16],
-) -> Result<Option<Vec<Tlv>>, ParserError> {
-    let mut tlvs = Vec::new();
-    for tlv in TlvList::from_bytes(tlv_bytes).iter() {
-        let tlv = tlv?;
-        if negotiated_extensions.contains(&tlv.r#type.extension_type) {
-            tlvs.push(tlv);
-        }
-    }
-    Ok((!tlvs.is_empty()).then_some(tlvs))
+    let tlvs = TlvList::from_bytes(tlv_bytes).for_extensions(negotiated_extensions)?;
+    Ok((
+        (header, payload).try_into()?,
+        (!tlvs.is_empty()).then_some(tlvs),
+    ))
 }
 
 /// A trait that every Sv2 message parser must implement.
