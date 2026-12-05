@@ -203,6 +203,12 @@ pub enum Error {
     /// The payload holds the IEEE-754 bit pattern of the rejected value.
     InvalidF32(u32),
 
+    /// Indicates a non-printable ASCII byte in a `Str0255` payload.
+    ///
+    /// `STR0_255` values only allow printable ASCII bytes (`0x20..=0x7E`). The payload holds the
+    /// first offending byte.
+    NonPrintableAscii(u8),
+
     /// Generic conversion error related to primitive types.
     PrimitiveConversionError,
 
@@ -255,6 +261,9 @@ impl core::fmt::Debug for Error {
                 .debug_tuple("InvalidF32")
                 .field(&f32::from_bits(*bits))
                 .finish(),
+            Error::NonPrintableAscii(byte) => {
+                f.debug_tuple("NonPrintableAscii").field(byte).finish()
+            }
             Error::PrimitiveConversionError => f.write_str("PrimitiveConversionError"),
             Error::DecodableConversionError => f.write_str("DecodableConversionError"),
             Error::UnInitializedDecoder => f.write_str("UnInitializedDecoder"),
@@ -335,5 +344,12 @@ mod tests {
             rendered,
             "ValueExceedsMaxSize(false, 1, 1, 32, [redacted], 33)"
         );
+    }
+
+    #[test]
+    fn non_printable_ascii_error_formats_offending_byte() {
+        let err = Error::NonPrintableAscii(0x0a);
+        assert_eq!(alloc::format!("{err:?}"), "NonPrintableAscii(10)");
+        assert_eq!(err.to_string(), "NonPrintableAscii(10)");
     }
 }

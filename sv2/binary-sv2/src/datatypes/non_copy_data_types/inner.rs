@@ -18,6 +18,7 @@ pub struct Inner<
     const SIZE: usize,
     const HEADERSIZE: usize,
     const MAXSIZE: usize,
+    const ISASCII: bool,
 > {
     data: &'a [u8],
 }
@@ -28,6 +29,7 @@ pub struct InnerOwned<
     const SIZE: usize,
     const HEADERSIZE: usize,
     const MAXSIZE: usize,
+    const ISASCII: bool,
 > {
     data: Vec<u8>,
 }
@@ -73,8 +75,14 @@ trait InnerBytes {
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    InnerBytes for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > InnerBytes for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     const ISFIXED: bool = ISFIXED;
     const SIZE: usize = SIZE;
@@ -86,8 +94,13 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    InnerBytes for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > InnerBytes for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     const ISFIXED: bool = ISFIXED;
     const SIZE: usize = SIZE;
@@ -99,20 +112,32 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    PartialEq<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
-    for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > PartialEq<InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
+    for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
-    fn eq(&self, other: &InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>) -> bool {
+    fn eq(&self, other: &InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>) -> bool {
         self.as_bytes() == other.as_bytes()
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    PartialEq<Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>>
-    for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > PartialEq<Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>>
+    for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
-    fn eq(&self, other: &Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>) -> bool {
+    fn eq(&self, other: &Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>) -> bool {
         self.as_bytes() == other.as_bytes()
     }
 }
@@ -154,8 +179,14 @@ impl fmt::Debug for HexPrefix<'_> {
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    fmt::Debug for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > fmt::Debug for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Inner")
@@ -165,8 +196,13 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    fmt::Debug for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > fmt::Debug for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InnerOwned")
@@ -316,6 +352,7 @@ fn validate_payload<
     const SIZE: usize,
     const HEADERSIZE: usize,
     const MAXSIZE: usize,
+    const ISASCII: bool,
 >(
     value: &[u8],
 ) -> Result<(), Error> {
@@ -337,24 +374,36 @@ fn validate_payload<
     }
 
     if value.len() > MAXSIZE {
-        Err(Error::ValueExceedsMaxSize(
+        return Err(Error::ValueExceedsMaxSize(
             ISFIXED,
             SIZE,
             HEADERSIZE,
             MAXSIZE,
             value[..value.len().min(ERROR_SAMPLE_LEN)].to_vec(),
             value.len(),
-        ))
-    } else {
-        Ok(())
+        ));
     }
+
+    if ISASCII {
+        if let Some(&byte) = value.iter().find(|b| !matches!(b, 0x20..=0x7e)) {
+            return Err(Error::NonPrintableAscii(byte));
+        }
+    }
+
+    Ok(())
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     pub fn new(data: &'a [u8]) -> Result<Self, Error> {
-        validate_payload::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>(data)?;
+        validate_payload::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>(data)?;
         Ok(Self { data })
     }
 
@@ -386,14 +435,14 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
         InnerBytes::try_as_array(self)
     }
 
-    pub fn into_owned(self) -> InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE> {
+    pub fn into_owned(self) -> InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII> {
         InnerOwned {
             data: self.data.to_vec(),
         }
     }
 }
 
-impl<const SIZE: usize> Inner<'_, true, SIZE, 0, 0> {
+impl<const SIZE: usize> Inner<'_, true, SIZE, 0, 0, false> {
     pub fn as_array(&self) -> &[u8; SIZE] {
         self.as_bytes()
             .try_into()
@@ -411,11 +460,16 @@ impl<const SIZE: usize> Inner<'_, true, SIZE, 0, 0> {
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     pub fn new(data: Vec<u8>) -> Result<Self, Error> {
-        validate_payload::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>(&data)?;
+        validate_payload::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>(&data)?;
         Ok(Self { data })
     }
 
@@ -439,10 +493,6 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
         InnerBytes::reversed_hex_string(self)
     }
 
-    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
-        &mut self.data
-    }
-
     pub fn to_owned_bytes(&self) -> Vec<u8> {
         self.data.clone()
     }
@@ -456,7 +506,15 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
     }
 }
 
-impl<const SIZE: usize> InnerOwned<true, SIZE, 0, 0> {
+impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
+    InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, false>
+{
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+impl<const SIZE: usize> InnerOwned<true, SIZE, 0, 0, false> {
     pub fn as_array(&self) -> &[u8; SIZE] {
         self.as_bytes()
             .try_into()
@@ -474,8 +532,14 @@ impl<const SIZE: usize> InnerOwned<true, SIZE, 0, 0> {
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&'a [u8]> for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&'a [u8]> for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -484,8 +548,14 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&'a mut [u8]> for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&'a mut [u8]> for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -494,20 +564,26 @@ impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const 
     }
 }
 
-impl<'a, const SIZE: usize> From<&'a [u8; SIZE]> for Inner<'a, true, SIZE, 0, 0> {
+impl<'a, const SIZE: usize> From<&'a [u8; SIZE]> for Inner<'a, true, SIZE, 0, 0, false> {
     fn from(value: &'a [u8; SIZE]) -> Self {
         Self { data: &value[..] }
     }
 }
 
-impl<'a, const SIZE: usize> From<&'a mut [u8; SIZE]> for Inner<'a, true, SIZE, 0, 0> {
+impl<'a, const SIZE: usize> From<&'a mut [u8; SIZE]> for Inner<'a, true, SIZE, 0, 0, false> {
     fn from(value: &'a mut [u8; SIZE]) -> Self {
         Self { data: &value[..] }
     }
 }
 
-impl<'a, const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&'a [u8; N]> for Inner<'a, false, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const N: usize,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&'a [u8; N]> for Inner<'a, false, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -516,8 +592,14 @@ impl<'a, const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSI
     }
 }
 
-impl<'a, const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&'a mut [u8; N]> for Inner<'a, false, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const N: usize,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&'a mut [u8; N]> for Inner<'a, false, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -526,8 +608,13 @@ impl<'a, const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSI
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<Vec<u8>> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<Vec<u8>> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -536,13 +623,18 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&[u8]> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&[u8]> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        validate_payload::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>(value)?;
+        validate_payload::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>(value)?;
 
         Ok(Self {
             data: value.to_vec(),
@@ -550,13 +642,13 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
     }
 }
 
-impl<const SIZE: usize> From<[u8; SIZE]> for InnerOwned<true, SIZE, 0, 0> {
+impl<const SIZE: usize> From<[u8; SIZE]> for InnerOwned<true, SIZE, 0, 0, false> {
     fn from(value: [u8; SIZE]) -> Self {
         Self { data: value.into() }
     }
 }
 
-impl<const SIZE: usize> From<&[u8; SIZE]> for InnerOwned<true, SIZE, 0, 0> {
+impl<const SIZE: usize> From<&[u8; SIZE]> for InnerOwned<true, SIZE, 0, 0, false> {
     fn from(value: &[u8; SIZE]) -> Self {
         Self {
             data: value.to_vec(),
@@ -564,7 +656,7 @@ impl<const SIZE: usize> From<&[u8; SIZE]> for InnerOwned<true, SIZE, 0, 0> {
     }
 }
 
-impl<const SIZE: usize> From<&mut [u8; SIZE]> for InnerOwned<true, SIZE, 0, 0> {
+impl<const SIZE: usize> From<&mut [u8; SIZE]> for InnerOwned<true, SIZE, 0, 0, false> {
     fn from(value: &mut [u8; SIZE]) -> Self {
         Self {
             data: value.to_vec(),
@@ -572,8 +664,13 @@ impl<const SIZE: usize> From<&mut [u8; SIZE]> for InnerOwned<true, SIZE, 0, 0> {
     }
 }
 
-impl<const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<[u8; N]> for InnerOwned<false, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const N: usize,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<[u8; N]> for InnerOwned<false, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -582,8 +679,13 @@ impl<const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: 
     }
 }
 
-impl<const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&[u8; N]> for InnerOwned<false, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const N: usize,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&[u8; N]> for InnerOwned<false, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -592,8 +694,13 @@ impl<const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: 
     }
 }
 
-impl<const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    TryFrom<&mut [u8; N]> for InnerOwned<false, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const N: usize,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > TryFrom<&mut [u8; N]> for InnerOwned<false, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     type Error = Error;
 
@@ -602,24 +709,39 @@ impl<const N: usize, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: 
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize> GetSize
-    for Inner<'_, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > GetSize for Inner<'_, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn get_size(&self) -> usize {
         self.len() + HEADERSIZE
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize> GetSize
-    for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > GetSize for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn get_size(&self) -> usize {
         self.len() + HEADERSIZE
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize> SizeHint
-    for Inner<'_, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > SizeHint for Inner<'_, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn size_hint(data: &[u8], offset: usize) -> Result<usize, Error> {
         size_hint_inner::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>(data, offset)
@@ -630,8 +752,13 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize> SizeHint
-    for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > SizeHint for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn size_hint(data: &[u8], offset: usize) -> Result<usize, Error> {
         size_hint_inner::<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>(data, offset)
@@ -644,8 +771,14 @@ impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXS
 
 use crate::codec::decodable::FieldMarker;
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Sv2DataType<'a> for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Sv2DataType<'a> for Inner<'a, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 where
     Self: TryInto<FieldMarker>,
 {
@@ -658,8 +791,14 @@ where
     }
 }
 
-impl<'a, const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    Sv2DataType<'a> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        'a,
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > Sv2DataType<'a> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 where
     Self: TryInto<FieldMarker>,
 {
@@ -672,16 +811,26 @@ where
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    AsRef<[u8]> for Inner<'_, ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > AsRef<[u8]> for Inner<'_, ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
 
-impl<const ISFIXED: bool, const SIZE: usize, const HEADERSIZE: usize, const MAXSIZE: usize>
-    AsRef<[u8]> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE>
+impl<
+        const ISFIXED: bool,
+        const SIZE: usize,
+        const HEADERSIZE: usize,
+        const MAXSIZE: usize,
+        const ISASCII: bool,
+    > AsRef<[u8]> for InnerOwned<ISFIXED, SIZE, HEADERSIZE, MAXSIZE, ISASCII>
 {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
@@ -789,31 +938,31 @@ mod test {
     #[test]
     fn invalid_type_configurations_are_rejected_at_construction() {
         assert!(catch_unwind(|| {
-            let _ = InnerOwned::<true, 1, 1, 0>::new(vec![0]);
+            let _ = InnerOwned::<true, 1, 1, 0, false>::new(vec![0]);
         })
         .is_err());
 
         assert!(catch_unwind(|| {
-            let _ = InnerOwned::<false, 0, 0, 255>::new(vec![1, 2, 3]);
+            let _ = InnerOwned::<false, 0, 0, 255, false>::new(vec![1, 2, 3]);
         })
         .is_err());
 
         assert!(catch_unwind(|| {
-            let _ = InnerOwned::<false, 1, 1, 1000>::new(vec![0]);
+            let _ = InnerOwned::<false, 1, 1, 1000, false>::new(vec![0]);
         })
         .is_err());
     }
 
     #[test]
     fn invalid_type_configurations_are_rejected_at_read_and_write_boundaries() {
-        type InvalidVariable<'a> = Inner<'a, false, 0, 0, 255>;
+        type InvalidVariable<'a> = Inner<'a, false, 0, 0, 255, false>;
 
         assert!(catch_unwind(|| {
             let _ = <InvalidVariable<'_> as SizeHint>::size_hint(&[], 0);
         })
         .is_err());
 
-        let invalid_fixed = InnerOwned::<true, 1, 1, 0> { data: vec![0] };
+        let invalid_fixed = InnerOwned::<true, 1, 1, 0, false> { data: vec![0] };
         assert!(catch_unwind(move || {
             let mut dst = [0_u8; 2];
             let _ = super::write_inner_to_slice(&invalid_fixed, &mut dst);
@@ -825,13 +974,13 @@ mod test {
     // `ValueExceedsMaxSize`, matching the pre-split `Inner` behavior.
     #[test]
     fn fixed_payload_length_mismatch_errors_are_precise() {
-        let too_short = InnerOwned::<true, 4, 0, 0>::new(vec![0; 3]);
+        let too_short = InnerOwned::<true, 4, 0, 0, false>::new(vec![0; 3]);
         assert!(matches!(
             too_short,
             Err(Error::ValueExceedsMaxSize(true, 4, 0, 0, _, 3))
         ));
 
-        let too_long = InnerOwned::<true, 4, 0, 0>::new(vec![0; 5]);
+        let too_long = InnerOwned::<true, 4, 0, 0, false>::new(vec![0; 5]);
         assert!(matches!(
             too_long,
             Err(Error::ValueExceedsMaxSize(true, 4, 0, 0, _, 5))
@@ -840,13 +989,13 @@ mod test {
 
     #[test]
     fn variable_payload_length_must_fit_header() {
-        assert!(InnerOwned::<false, 1, 1, 255>::new(vec![0; 255]).is_ok());
-        assert!(InnerOwned::<false, 1, 1, 255>::new(vec![0; 256]).is_err());
+        assert!(InnerOwned::<false, 1, 1, 255, false>::new(vec![0; 255]).is_ok());
+        assert!(InnerOwned::<false, 1, 1, 255, false>::new(vec![0; 256]).is_err());
     }
 
     #[test]
     fn fixed_zero_length_size_hint_is_allowed() {
-        type FixedZero<'a> = Inner<'a, true, 0, 0, 0>;
+        type FixedZero<'a> = Inner<'a, true, 0, 0, 0, false>;
 
         assert_eq!(<FixedZero<'_> as SizeHint>::size_hint(&[], 0).unwrap(), 0);
     }

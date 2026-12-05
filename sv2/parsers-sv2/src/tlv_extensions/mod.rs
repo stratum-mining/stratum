@@ -60,7 +60,7 @@ impl TlvField for UserIdentity {
 
         // Create UserIdentity from raw bytes
         UserIdentity::from_bytes(&tlv.value)
-            .map_err(|e| UserIdentityError::InvalidUtf8(e.into()).into())
+            .map_err(|e| UserIdentityError::NonPrintableAscii(e.into()).into())
     }
 
     /// Converts this UserIdentity into a TLV structure.
@@ -75,5 +75,34 @@ impl TlvField for UserIdentity {
             Self::FIELD_TYPE,
             self.as_bytes().to_vec(),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_tlv_rejects_non_printable_ascii() {
+        let bad = Tlv::new(
+            UserIdentity::EXTENSION_TYPE,
+            UserIdentity::FIELD_TYPE,
+            alloc::vec![b'w', 0x0A, b'1'],
+        )
+        .unwrap();
+        assert!(matches!(
+            UserIdentity::from_tlv(&bad),
+            Err(ParserError::ExtensionError(ExtensionError::UserIdentity(
+                UserIdentityError::NonPrintableAscii(_)
+            )))
+        ));
+
+        let good = Tlv::new(
+            UserIdentity::EXTENSION_TYPE,
+            UserIdentity::FIELD_TYPE,
+            b"worker_1".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(UserIdentity::from_tlv(&good).unwrap().as_str(), "worker_1");
     }
 }

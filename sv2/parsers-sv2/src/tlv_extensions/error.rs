@@ -46,8 +46,8 @@ pub enum UserIdentityError {
     /// Contains the actual field_type found.
     InvalidFieldType(u8),
 
-    /// Invalid UTF-8 in UserIdentity.
-    InvalidUtf8(String),
+    /// Non-printable ASCII bytes in UserIdentity.
+    NonPrintableAscii(String),
 }
 
 impl fmt::Display for UserIdentityError {
@@ -68,7 +68,7 @@ impl fmt::Display for UserIdentityError {
                 "Invalid field type 0x{:02x}, expected 0x01 (UserIdentity)",
                 field_type
             ),
-            UserIdentityError::InvalidUtf8(msg) => write!(f, "Invalid UTF-8: {}", msg),
+            UserIdentityError::NonPrintableAscii(msg) => write!(f, "Non-printable ASCII: {}", msg),
         }
     }
 }
