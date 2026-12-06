@@ -90,7 +90,7 @@ where
     //
     // Performs authenticated encryption on the provided `data` buffer, modifying it in place to
     // contain the ciphertext. The encryption is performed using the current nonce and the AAD.
-    // The nonce is incremented after each successful encryption.
+    // The nonce is incremented after each encryption, whether it succeeds or not.
     fn encrypt_with_ad<T: Buffer>(&mut self, ad: &[u8], data: &mut T) -> Result<(), Error> {
         // The Noise spec reserves nonce 2^64-1: once the counter reaches it, fail instead of
         // using it or wrapping back to 0.
@@ -98,19 +98,14 @@ where
             return Err(Error);
         }
         let n = self.nonce_to_bytes();
+        let Some(c) = self.get_cipher() else {
+            return Ok(());
+        };
+        let result = c.encrypt(&n, ad, data);
+        // A failed encryption may already have written keystream into `data`, so its nonce is
+        // spent too.
         self.set_n(self.get_n() + 1);
-        if let Some(c) = self.get_cipher() {
-            match c.encrypt(&n, ad, data) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    self.set_n(self.get_n() - 1);
-                    Err(e)
-                }
-            }
-        } else {
-            self.set_n(self.get_n() - 1);
-            Ok(())
-        }
+        result
     }
 
     // Decrypts the data in place using the cipher and AAD (`ad`).
