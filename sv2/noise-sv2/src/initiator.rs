@@ -53,7 +53,7 @@ use crate::{
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit};
 use secp256k1::{
     ellswift::{ElligatorSwift, ElligatorSwiftParty},
-    Keypair, PublicKey, XOnlyPublicKey,
+    Keypair, PublicKey, Secp256k1, XOnlyPublicKey,
 };
 
 /// Manages the initiator's role in the Noise NX handshake, handling key exchange, encryption, and
@@ -224,7 +224,8 @@ impl Initiator {
     /// On success, the function returns a 64-byte array containing the encoded public key.
     /// If an error occurs during encryption, it returns an [`AeadError`].
     pub fn step_0(&mut self) -> Result<[u8; ELLSWIFT_ENCODING_SIZE], AeadError> {
-        let elliswift_enc_pubkey = ElligatorSwift::from_pubkey(self.e.public_key()).to_array();
+        let elliswift_enc_pubkey =
+            ElligatorSwift::from_seckey(&Secp256k1::new(), self.e.secret_key(), None).to_array();
         self.mix_hash(&elliswift_enc_pubkey);
         self.encrypt_and_hash(&mut vec![])?;
 
@@ -292,7 +293,9 @@ impl Initiator {
         // 3. calls `MixHash(re.public_key)`
         // 4. calls `MixKey(ECDH(e.private_key, re.public_key))`
         let e_private_key = self.e.secret_key();
-        let elligatorswift_ours_ephemeral = ElligatorSwift::from_pubkey(self.e.public_key());
+        // The same encoding `step_0` sent: it is a function of the secret key alone.
+        let elligatorswift_ours_ephemeral =
+            ElligatorSwift::from_seckey(&Secp256k1::new(), e_private_key, None);
         let elligatorswift_theirs_ephemeral =
             ElligatorSwift::from_array(elliswift_theirs_ephemeral_serialized);
         let mut ecdh_ephemeral: [u8; 32] = ElligatorSwift::shared_secret(
