@@ -228,4 +228,48 @@ mod test {
         assert!(cipher.decrypt(&mut data).is_err());
         assert_eq!(cipher.get_n(), u64::MAX);
     }
+
+    // Holds the message but has no room for the tag.
+    struct NoRoomForTag(alloc::vec::Vec<u8>);
+
+    impl AsRef<[u8]> for NoRoomForTag {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl AsMut<[u8]> for NoRoomForTag {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    impl Buffer for NoRoomForTag {
+        fn extend_from_slice(&mut self, _: &[u8]) -> Result<(), Error> {
+            Err(Error)
+        }
+
+        fn truncate(&mut self, len: usize) {
+            self.0.truncate(len)
+        }
+    }
+
+    #[test]
+    fn failed_encryption_spends_its_nonce() {
+        let key = [7u8; 32];
+        let new_cipher = || Cipher::from_key_and_cipher(key, ChaCha20Poly1305::new(&key.into()));
+        let mut sender = new_cipher();
+
+        assert!(sender
+            .encrypt(&mut NoRoomForTag(alloc::vec![1u8, 2, 3]))
+            .is_err());
+        let mut sent = alloc::vec![4u8, 5, 6];
+        sender.encrypt(&mut sent).unwrap();
+
+        assert!(new_cipher().decrypt(&mut sent.clone()).is_err());
+        let mut receiver = new_cipher();
+        receiver.set_n(1);
+        receiver.decrypt(&mut sent).unwrap();
+        assert_eq!(sent, [4u8, 5, 6]);
+    }
 }
