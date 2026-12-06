@@ -3,11 +3,8 @@
 //! This extension enables tracking of individual worker hashrates within aggregated extended channels
 //! by appending TLV-encoded worker identity fields to SubmitSharesExtended messages.
 
-use alloc::{
-    fmt,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::fmt;
+use binary_sv2::Str0255Owned;
 
 /// Maximum length for user identity in bytes as per the spec.
 pub const MAX_USER_IDENTITY_LENGTH: usize = 32;
@@ -24,14 +21,14 @@ pub const FIELD_TYPE_USER_IDENTITY: u8 = 0x01;
 /// `SubmitSharesExtended` messages via TLV encoding when the Worker-Specific Hashrate Tracking
 /// extension (0x0002) is negotiated.
 ///
-/// The UserIdentity is stored as raw UTF-8 bytes (max 32 bytes) to
-/// match the TLV specification exactly.
+/// The UserIdentity is stored as printable ASCII bytes (`0x20..=0x7E`, max 32 bytes) to
+/// match the TLV specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserIdentity {
-    /// UserIdentity as raw UTF-8 bytes (max 32 bytes).
+    /// Validated printable ASCII bytes (max 32 bytes).
     ///
     /// The TLV Value field contains these raw bytes directly.
-    pub(crate) user_identity: Vec<u8>,
+    pub(crate) user_identity: Str0255Owned,
 }
 
 impl UserIdentity {
@@ -45,42 +42,28 @@ impl UserIdentity {
         if bytes.len() > MAX_USER_IDENTITY_LENGTH {
             return Err("UserIdentity exceeds 32 bytes");
         }
-        Ok(Self {
-            user_identity: bytes.to_vec(),
-        })
+        let user_identity = Str0255Owned::try_from(bytes).map_err(|_| {
+            "UserIdentity must contain only printable ASCII characters (0x20..=0x7E)"
+        })?;
+        Ok(Self { user_identity })
     }
 
-    /// Returns the UserIdentity as a string slice (if valid UTF-8).
+    /// Returns the UserIdentity as a string slice.
     #[inline]
-    pub fn as_str(&self) -> Option<&str> {
-        core::str::from_utf8(&self.user_identity).ok()
-    }
-
-    /// Returns the UserIdentity as a String (if valid UTF-8) or hex representation.
-    pub fn as_string_or_hex(&self) -> String {
-        match core::str::from_utf8(&self.user_identity) {
-            Ok(s) => s.to_string(),
-            Err(_) => {
-                let mut hex = String::from("0x");
-                for byte in &self.user_identity {
-                    use core::fmt::Write;
-                    let _ = write!(&mut hex, "{:02x}", byte);
-                }
-                hex
-            }
-        }
+    pub fn as_str(&self) -> &str {
+        self.user_identity.as_str()
     }
 
     /// Returns the raw bytes of the UserIdentity.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        self.user_identity.as_slice()
+        self.user_identity.as_bytes()
     }
 
     /// Returns the length of the UserIdentity in bytes.
     #[inline]
     pub fn len(&self) -> usize {
-        self.user_identity.as_slice().len()
+        self.user_identity.len()
     }
 
     /// Returns true if the UserIdentity is empty.
@@ -92,19 +75,18 @@ impl UserIdentity {
 
 impl fmt::Display for UserIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "UserIdentity({})", self.as_string_or_hex())
+        write!(f, "UserIdentity({})", self.as_str())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     #[test]
     fn test_user_identity() {
         let msg = UserIdentity::new("Worker_001").unwrap();
-        assert_eq!(msg.as_str().unwrap(), "Worker_001");
+        assert_eq!(msg.as_str(), "Worker_001");
         assert_eq!(msg.len(), 10);
     }
 
@@ -114,14 +96,14 @@ mod tests {
         assert_eq!(worker_name.len(), MAX_USER_IDENTITY_LENGTH);
 
         let msg = UserIdentity::new(worker_name).unwrap();
-        assert_eq!(msg.as_str().unwrap(), worker_name);
+        assert_eq!(msg.as_str(), worker_name);
         assert_eq!(msg.len(), 32);
     }
 
     #[test]
     fn test_user_identity_short() {
         let msg = UserIdentity::new("W1").unwrap();
-        assert_eq!(msg.as_str().unwrap(), "W1");
+        assert_eq!(msg.as_str(), "W1");
         assert_eq!(msg.len(), 2);
         assert!(!msg.is_empty());
     }
@@ -131,6 +113,7 @@ mod tests {
         let msg = UserIdentity::new("").unwrap();
         assert!(msg.is_empty());
         assert_eq!(msg.len(), 0);
+        assert_eq!(msg.as_str(), "");
     }
 
     #[test]
@@ -141,15 +124,18 @@ mod tests {
     }
 
     #[test]
-    fn test_as_string_or_hex() {
-        let msg = UserIdentity::new("Worker").unwrap();
-        assert_eq!(msg.as_string_or_hex(), "Worker");
-
-        // Test with invalid UTF-8
-        let invalid_utf8 = UserIdentity {
-            user_identity: vec![0xFF, 0xFE],
-        };
-        assert!(invalid_utf8.as_string_or_hex().starts_with("0x"));
+    fn test_user_identity_rejects_non_printable_ascii() {
+        assert!(UserIdentity::new("Worker\n1").is_err());
+        assert!(UserIdentity::new("Worker\t1").is_err());
+        assert!(UserIdentity::new("Worker\r1").is_err());
+        assert!(UserIdentity::new("Worker\x7f").is_err());
+        assert!(UserIdentity::new("Worker_ü").is_err());
+        assert!(UserIdentity::from_bytes(&[0x00]).is_err());
+        assert!(UserIdentity::from_bytes(&[0x1F]).is_err());
+        assert!(UserIdentity::from_bytes(&[0x7F]).is_err());
+        assert!(UserIdentity::from_bytes(&[0x80]).is_err());
+        assert!(UserIdentity::from_bytes(&[0xFF, 0xFE]).is_err());
+        assert!(UserIdentity::from_bytes(&[0x20, 0x7E]).is_ok());
     }
 
     #[test]

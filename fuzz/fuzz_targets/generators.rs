@@ -121,12 +121,15 @@ pub fn gen_b0255(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Generates a `Str0255` with a one-byte length prefix.
+/// Generates a `Str0255` with a one-byte length prefix and printable ASCII (`0x20..=0x7E`) payload.
 pub fn gen_str0255(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
-    let payload = gen_var_payload(u, 255)?;
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(payload.len() as u8);
-    buf.extend_from_slice(&payload);
+    let cap = u.len().min(255);
+    let len = u.int_in_range(0..=cap)?.min(u.len());
+    let mut buf = Vec::with_capacity(1 + len);
+    buf.push(len as u8);
+    for _ in 0..len {
+        buf.push(u.int_in_range(0x20u8..=0x7Eu8)?);
+    }
     Ok(buf)
 }
 
