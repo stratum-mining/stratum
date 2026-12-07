@@ -26,21 +26,32 @@ pub const VERSION_ROLLING_MASK: u32 = 0x1fffffe0;
 /// Mirrors Bitcoin Core's `MAX_FUTURE_BLOCK_TIME` (`src/chain.h`): a block timestamp more than
 /// 2 hours in the future is consensus-invalid.
 ///
-/// Share validation enforces `share.ntime <= ntime_start + MAX_FUTURE_BLOCK_TIME`, where
-/// `ntime_start` is the referenced job's as the miner was told it on the wire (the chain tip's
-/// for jobs built from a template or activated under it, the application's own for a prebuilt
-/// job), anchoring the consensus allowance at the receipt of the message that supplied it
-/// (`ntime_start` ≈ wall time when that message arrived, since this crate is `no_std`-compatible
-/// and has no clock). The Sv2 spec imposes no protocol-level upper bound on `ntime`, leaving it to
-/// consensus and to server policy: embedding applications that have a time source can
-/// additionally enforce a tighter tolerance. The bound equals the consensus limit at receipt and
-/// becomes conservative as the job ages; a false rejection would require a >2h-old job *and* a
-/// miner stamping wall time instead of rolling from the job's `ntime_start` — a known, negligible
-/// edge. It holds only because the `ntime_start` validated against is the one on the wire: a job
-/// validated against an older `ntime_start` than the miner was given (a job stamped with the
-/// time it was produced, validated against a chain tip over two hours old) would refuse every
-/// share rolled from the wire value, which is why a prebuilt job carries its own `ntime_start`.
+/// Share validation has separate bounds by side: client channels use the referenced job's
+/// `ntime_start + MAX_FUTURE_BLOCK_TIME` because they have no wall clock, while server channels
+/// enforce `share.ntime <= current_unix_time + MAX_FUTURE_BLOCK_TIME`. Server channels fall back
+/// to the referenced job's `ntime_start` only if the process clock is unavailable. The lower bound
+/// remains the referenced job's `ntime_start` on both sides. The Sv2 spec imposes no protocol-level
+/// upper bound on `ntime`; consensus and local server policy determine the validation tolerance.
 pub const MAX_FUTURE_BLOCK_TIME: u32 = 2 * 60 * 60;
+
+/// Returns the server's current Unix timestamp, or `None` if the clock is unavailable.
+#[cfg(not(feature = "no_std"))]
+pub(crate) fn server_unix_time() -> Option<u32> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u32::try_from(duration.as_secs()).ok())
+}
+
+/// Upper bound for a server share's `ntime`.
+///
+/// Server channels use the current wall-clock time when it is available. They retain the
+/// job-start anchor only as a fallback when the process clock cannot provide a Unix timestamp.
+#[cfg(not(feature = "no_std"))]
+pub(crate) fn server_ntime_upper_bound(job_ntime_start: u32, now: Option<u32>) -> u32 {
+    now.unwrap_or(job_ntime_start)
+        .saturating_add(MAX_FUTURE_BLOCK_TIME)
+}
 
 /// Maximum size, in bytes, of a coinbase transaction `scriptSig`, as mandated by Bitcoin
 /// consensus rules.
@@ -130,3 +141,36 @@ pub mod vardiff;
 
 #[cfg(not(feature = "no_std"))]
 pub use vardiff::{classic::VardiffState, Vardiff};
+
+#[cfg(all(test, not(feature = "no_std")))]
+mod test {
+    use super::*;
+
+    #[test]
+    fn server_ntime_bound_uses_clock_instead_of_job_start() {
+        let now = 1_800_000_000;
+
+        // A job-start ahead of the clock must not expand the server upper bound.
+        let ahead = now + 2 * 60 * 60;
+        assert_eq!(
+            server_ntime_upper_bound(ahead, Some(now)),
+            now + MAX_FUTURE_BLOCK_TIME
+        );
+
+        // A job-start behind the clock must not lower the server upper bound.
+        let behind = now - 3 * 60 * 60;
+        assert_eq!(
+            server_ntime_upper_bound(behind, Some(now)),
+            now + MAX_FUTURE_BLOCK_TIME
+        );
+    }
+
+    #[test]
+    fn server_ntime_bound_falls_back_without_clock() {
+        let job_ntime_start = 1_800_000_000;
+        assert_eq!(
+            server_ntime_upper_bound(job_ntime_start, None),
+            job_ntime_start + MAX_FUTURE_BLOCK_TIME
+        );
+    }
+}
