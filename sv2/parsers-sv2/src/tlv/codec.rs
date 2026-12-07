@@ -42,7 +42,7 @@ impl Type {
 /// - Value (variable): Raw byte data
 ///
 /// Total size: 5 bytes (TLV header) + value length
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tlv {
     /// TLV type (extension_type + field_type)
     pub r#type: Type,
@@ -166,8 +166,14 @@ impl fmt::Display for Tlv {
     }
 }
 
+const MAX_TLV_VALUE_BYTES: usize = 255;
+
 /// Helper function to convert TLV value bytes to a human-readable string.
 fn value_to_string(bytes: &[u8]) -> String {
+    if bytes.len() > MAX_TLV_VALUE_BYTES {
+        return bytes_to_hex(bytes);
+    }
+
     match core::str::from_utf8(bytes) {
         Ok(s) => {
             // Check if the string is printable ASCII/UTF-8
@@ -181,13 +187,28 @@ fn value_to_string(bytes: &[u8]) -> String {
     }
 }
 
-/// Helper function to convert bytes to hex string representation.
+/// Helper function to convert bytes to a bounded hexadecimal string.
 fn bytes_to_hex(bytes: &[u8]) -> String {
+    let shown = bytes.len().min(MAX_TLV_VALUE_BYTES);
     let mut hex = String::from("0x");
-    for byte in bytes {
+    for byte in &bytes[..shown] {
         let _ = write!(&mut hex, "{:02x}", byte);
     }
+    let truncated = (bytes.len() - shown) * 2;
+    if truncated > 0 {
+        let _ = write!(&mut hex, "…<truncated {} chars>", truncated);
+    }
     hex
+}
+
+impl fmt::Debug for Tlv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tlv")
+            .field("type", &self.r#type)
+            .field("length", &self.length)
+            .field("value", &value_to_string(&self.value))
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +305,19 @@ mod tests {
             value: vec![0; len],
         };
         assert_eq!(tlv.encode(), Err(TlvError::ValueTooLong(len)));
+    }
+
+    #[test]
+    fn test_tlv_display_and_debug_bound_large_values() {
+        let tlv = Tlv::new(0x0002, 0x01, vec![0xab; u16::MAX as usize]).unwrap();
+
+        let display = alloc::format!("{}", tlv);
+        assert!(display.len() < 600);
+        assert!(display.contains("…<truncated 130560 chars>"));
+
+        let debug = alloc::format!("{:?}", tlv);
+        assert!(debug.len() < 700);
+        assert!(debug.contains("…<truncated 130560 chars>"));
     }
 
     #[test]
