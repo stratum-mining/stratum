@@ -8,7 +8,7 @@ use binary_sv2::{
     decodable::{DecodableField, FieldMarker},
     Deserialize, GetSize, Serialize, Str0255,
 };
-use core::convert::{TryFrom, TryInto};
+use core::convert::TryInto;
 
 /// Used by downstream to initiate a Stratum V2 connection with an upstream role.
 ///
@@ -58,7 +58,7 @@ impl fmt::Display for SetupConnection<'_> {
         write!(
             f,
             "SetupConnection(protocol: {}, min_version: {}, max_version: {}, flags: 0x{:08x}, endpoint_host: {}, endpoint_port: {}, vendor: {}, hardware_version: {}, firmware: {}, device_id: {})",
-            self.protocol as u8,
+            self.protocol.as_u8(),
             self.min_version,
             self.max_version,
             self.flags,
@@ -77,7 +77,7 @@ impl fmt::Display for SetupConnectionOwned {
         write!(
             f,
             "SetupConnection(protocol: {}, min_version: {}, max_version: {}, flags: 0x{:08x}, endpoint_host: {}, endpoint_port: {}, vendor: {}, hardware_version: {}, firmware: {}, device_id: {})",
-            self.protocol as u8,
+            self.protocol.as_u8(),
             self.min_version,
             self.max_version,
             self.flags,
@@ -172,6 +172,7 @@ impl SetupConnection<'_> {
                 // These protocols do not define flags for setting up a connection.
                 false
             }
+            Protocol::Unknown(_) => false,
         }
     }
 
@@ -364,12 +365,27 @@ pub enum Protocol {
     JobDeclarationProtocol = SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT,
     /// Template distribution protocol.
     TemplateDistributionProtocol = SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT,
+    /// Protocol value not defined by this crate.
+    Unknown(u8),
+}
+
+impl Protocol {
+    /// Returns the raw protocol discriminant.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Protocol::MiningProtocol => SV2_MINING_PROTOCOL_DISCRIMINANT,
+            Protocol::JobDeclarationProtocol => SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT,
+            Protocol::TemplateDistributionProtocol => {
+                SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT
+            }
+            Protocol::Unknown(value) => value,
+        }
+    }
 }
 
 impl From<Protocol> for binary_sv2::encodable::EncodableField<'_> {
     fn from(v: Protocol) -> Self {
-        let val = v as u8;
-        val.into()
+        v.as_u8().into()
     }
 }
 
@@ -385,22 +401,19 @@ impl<'decoder> binary_sv2::Decodable<'decoder> for Protocol {
     ) -> core::result::Result<Self, binary_sv2::Error> {
         let val = v.pop().ok_or(binary_sv2::Error::NoDecodableFieldPassed)?;
         let val: u8 = val.try_into()?;
-        val.try_into()
-            .map_err(|_| binary_sv2::Error::ValueIsNotAValidProtocol(val))
+        Ok(val.into())
     }
 }
 
-impl TryFrom<u8> for Protocol {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
+impl From<u8> for Protocol {
+    fn from(value: u8) -> Self {
         match value {
-            SV2_MINING_PROTOCOL_DISCRIMINANT => Ok(Protocol::MiningProtocol),
-            SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT => Ok(Protocol::JobDeclarationProtocol),
+            SV2_MINING_PROTOCOL_DISCRIMINANT => Protocol::MiningProtocol,
+            SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT => Protocol::JobDeclarationProtocol,
             SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT => {
-                Ok(Protocol::TemplateDistributionProtocol)
+                Protocol::TemplateDistributionProtocol
             }
-            _ => Err(()),
+            value => Protocol::Unknown(value),
         }
     }
 }
@@ -429,6 +442,29 @@ mod test {
             Err(e) => panic!("Expected ReadError(0, 1), got {:?}", e),
             Ok(_) => panic!("Expected error, got Ok"),
         }
+    }
+
+    #[test]
+    fn test_unknown_protocol_decodes_and_round_trips() {
+        let mut data = vec![
+            3, // protocol
+            2, 0, // min_version
+            2, 0, // max_version
+            0, 0, 0, 0, // flags
+            0, // endpoint_host: empty STR0255
+            0, 0, // endpoint_port
+            0, // vendor
+            0, // hardware_version
+            0, // firmware
+            0, // device_id
+        ];
+
+        let setup = SetupConnection::from_bytes(&mut data).unwrap();
+        assert_eq!(setup.protocol, Protocol::Unknown(3));
+
+        let mut encoded = binary_sv2::to_bytes(setup).unwrap();
+        let setup = SetupConnection::from_bytes(&mut encoded).unwrap();
+        assert_eq!(setup.protocol, Protocol::Unknown(3));
     }
 
     #[test]
