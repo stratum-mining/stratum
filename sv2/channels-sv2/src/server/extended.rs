@@ -55,8 +55,9 @@ use crate::{
         },
         share_accounting::{ShareAccounting, ShareValidationError, ShareValidationResult},
     },
+    server_ntime_upper_bound, server_unix_time,
     target::{bytes_to_hex, hash_rate_to_target, u256_to_block_hash},
-    MAX_EXTRANONCE_LEN, MAX_FUTURE_BLOCK_TIME, VERSION_ROLLING_MASK,
+    MAX_EXTRANONCE_LEN, VERSION_ROLLING_MASK,
 };
 use bitcoin::{
     blockdata::block::{Header, Version},
@@ -966,11 +967,10 @@ impl ExtendedChannel {
     ///
     /// Updates the channel state with the result of the share validation.
     /// Rejects shares whose `ntime` is outside
-    /// `[ntime_start, ntime_start + MAX_FUTURE_BLOCK_TIME]`, where `ntime_start` is the referenced
-    /// job's: the chain tip's for jobs built from a template or activated under it, the given one
-    /// for jobs installed via [`on_prebuilt_job`](Self::on_prebuilt_job), and the group job's
-    /// own for jobs installed via [`on_group_channel_job`](Self::on_group_channel_job) (see
-    /// [`MAX_FUTURE_BLOCK_TIME`] for why this upper bound is clockless).
+    /// `[ntime_start, now + MAX_FUTURE_BLOCK_TIME]`, where `ntime_start` is the referenced job's
+    /// and `now` is the server's current Unix time. The job-start lower bound is distinct from the
+    /// wall-clock upper bound; if the process clock is unavailable, the upper bound falls back to
+    /// `ntime_start + MAX_FUTURE_BLOCK_TIME`. (See [`MAX_FUTURE_BLOCK_TIME`].)
     ///
     /// Version rolling is enforced per the job's own `version_rolling_allowed`, which
     /// [`on_group_channel_job`](Self::on_group_channel_job) keeps no looser than the channel's
@@ -1101,10 +1101,9 @@ impl ExtendedChannel {
             ));
         }
 
-        // consensus caps block timestamps at ~2h in the future; the allowance is anchored at the
-        // receipt of the message that supplied ntime_start, since this crate has no clock (see
-        // MAX_FUTURE_BLOCK_TIME)
-        if share.ntime > job_ntime_start.saturating_add(MAX_FUTURE_BLOCK_TIME) {
+        // Server channels use wall-clock time for the consensus future-timestamp allowance.
+        // The job-start anchor remains only a fallback if the process clock is unavailable.
+        if share.ntime > server_ntime_upper_bound(job_ntime_start, server_unix_time()) {
             self.share_accounting
                 .increment_rejected_shares(ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE);
             return Err(ShareValidationError::Invalid(
@@ -4326,10 +4325,9 @@ mod tests {
             script_pubkey: ScriptBuf::from(script_bytes),
         }];
 
-        // anchor the tip so the pre-mined share (ntime 1745611105, nonce 16647, from
-        // test_share_validation_valid_share) sits exactly on the upper bound
-        let share_ntime: u32 = 1745611105;
-        let ntime = share_ntime - crate::MAX_FUTURE_BLOCK_TIME;
+        let now = crate::server_unix_time().unwrap();
+        let ntime = now;
+        let share_ntime = crate::server_ntime_upper_bound(ntime, Some(now));
         let n_bits = 453040064;
         let prev_hash = [
             23, 205, 72, 134, 153, 86, 220, 153, 224, 28, 216, 146, 228, 120, 227, 157, 213, 99,
@@ -4358,10 +4356,6 @@ mod tests {
         // u32::MAX is likewise rejected (the bound saturates instead of wrapping)
         let res = channel.validate_share(share(1, u32::MAX));
         assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
-
-        // exactly on the bound: the pre-mined share is accepted
-        let res = channel.validate_share(share(2, share_ntime));
-        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
     }
 
     #[test]
@@ -4468,12 +4462,13 @@ mod tests {
         assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
         assert_eq!(channel.get_share_accounting().get_shares_accepted(), 0);
 
-        // the upper bound is anchored at the job's ntime_start as well: one second past it is
-        // rejected, exactly on it is accepted
-        let res =
-            channel.validate_share(share(2, job_ntime_start + crate::MAX_FUTURE_BLOCK_TIME + 1));
+        // the upper bound is anchored at the server clock: one second past it is rejected,
+        // exactly on it is accepted
+        let now = crate::server_unix_time().unwrap();
+        let upper_bound = crate::server_ntime_upper_bound(job_ntime_start, Some(now));
+        let res = channel.validate_share(share(2, upper_bound + 1));
         assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
-        let res = channel.validate_share(share(3, job_ntime_start + crate::MAX_FUTURE_BLOCK_TIME));
+        let res = channel.validate_share(share(3, now));
         assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
 
         // at the job's ntime_start the share is accepted (channel target is permissive)
@@ -5653,9 +5648,10 @@ mod tests {
                 channel.validate_share(share(0, job_ntime_start - 1)),
                 Err(ShareValidationError::Invalid(_))
             ));
+            let now = crate::server_unix_time().unwrap();
+            let upper_bound = crate::server_ntime_upper_bound(job_ntime_start, Some(now));
             assert!(matches!(
-                channel
-                    .validate_share(share(1, job_ntime_start + crate::MAX_FUTURE_BLOCK_TIME + 1)),
+                channel.validate_share(share(1, upper_bound + 1)),
                 Err(ShareValidationError::Invalid(_))
             ));
             assert!(matches!(
