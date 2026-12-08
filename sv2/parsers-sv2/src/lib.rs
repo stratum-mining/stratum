@@ -2864,6 +2864,34 @@ mod test {
     }
 
     #[test]
+    fn unknown_extension_is_told_apart_from_an_unexpected_message() {
+        for (extension_type, negotiated) in [(0x0003u16, &[][..]), (0x8003, &[0x0002][..])] {
+            let ext = extension_type.to_le_bytes();
+            let header = Header::from_bytes(&[ext[0], ext[1], 0x00, 0, 0, 0]).unwrap();
+            assert!(matches!(
+                parse_message_frame_with_tlvs(header, &mut [], negotiated),
+                Err(ParserError::UnknownExtension(0x0003))
+            ));
+        }
+
+        // Known extensions: no such message in 0x0001, no message at all in 0x0002.
+        for (extension_type, message_type) in [(0x0001u16, 0x7f), (0x0002, 0x00)] {
+            let ext = extension_type.to_le_bytes();
+            let header = Header::from_bytes(&[ext[0], ext[1], message_type, 0, 0, 0]).unwrap();
+            assert!(matches!(
+                parse_message_frame_with_tlvs(header, &mut [], &[]),
+                Err(ParserError::UnexpectedMessage(m)) if m == message_type
+            ));
+        }
+
+        // The core protocol is not an unknown extension.
+        assert!(matches!(
+            Extensions::try_from((0x0000, 0x00, &mut [][..])),
+            Err(ParserError::UnexpectedMessage(0x00))
+        ));
+    }
+
+    #[test]
     fn truncated_tlv_rejects_the_frame() {
         let (header, mut payload) = frame_with_tlv_suffix(&TRUNCATED_TLV);
 
