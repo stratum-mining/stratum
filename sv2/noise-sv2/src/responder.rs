@@ -50,7 +50,7 @@ use alloc::{
     vec::Vec,
 };
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit};
-use secp256k1::{ellswift::ElligatorSwift, Keypair};
+use secp256k1::{ellswift::ElligatorSwift, Keypair, Secp256k1};
 
 /// Represents the state and operations of the responder in the Noise NX protocol handshake.
 /// It handles cryptographic key exchanges, manages handshake state, and securely establishes
@@ -281,7 +281,8 @@ impl Responder {
 
         // 4.5.2.1 Responder
         let mut out = [0; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE];
-        let elligatorswitf_ours_ephemeral = ElligatorSwift::from_pubkey(self.e.public_key());
+        let elligatorswitf_ours_ephemeral =
+            ElligatorSwift::from_seckey(&Secp256k1::new(), self.e.secret_key(), None);
         let elligatorswift_ours_ephemeral_serialized = elligatorswitf_ours_ephemeral.to_array();
         out[..ELLSWIFT_ENCODING_SIZE]
             .copy_from_slice(&elligatorswift_ours_ephemeral_serialized[..ELLSWIFT_ENCODING_SIZE]);
@@ -402,7 +403,6 @@ mod test {
 
     fn make_responder() -> Box<Responder> {
         use rand::{rngs::StdRng, SeedableRng};
-        use secp256k1::Secp256k1;
 
         let secp = Secp256k1::new();
         let mut rng = StdRng::seed_from_u64(42);
@@ -415,7 +415,6 @@ mod test {
     #[cfg_attr(miri, ignore)]
     fn new_certifies_the_static_key_from_the_given_time() {
         use rand::{rngs::StdRng, SeedableRng};
-        use secp256k1::Secp256k1;
 
         let mut rng = StdRng::seed_from_u64(7);
         let authority = Keypair::new(&Secp256k1::new(), &mut rng);

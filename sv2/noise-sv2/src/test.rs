@@ -144,3 +144,28 @@ fn pre_issued_certificate_is_sent_verbatim() {
         })
     ));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ephemeral_keys_on_the_wire_are_not_the_fixed_encoding_of_their_point() {
+    use secp256k1::{ellswift::ElligatorSwift, PublicKey};
+
+    // What an observer can compute from the wire bytes alone.
+    fn fixed_encoding(wire: &[u8]) -> [u8; 64] {
+        let point = PublicKey::from_ellswift(ElligatorSwift::from_array(wire.try_into().unwrap()));
+        ElligatorSwift::from_pubkey(point).to_array()
+    }
+
+    let key_pair = Responder::generate_key_with_rng(&mut rand::thread_rng());
+    let mut initiator =
+        Initiator::new_with_rng(key_pair.public_key().into(), &mut rand::thread_rng());
+    let responder = Responder::new_with_now_rng(key_pair, 60, 100, &mut rand::thread_rng());
+
+    let first_message = initiator.step_0().unwrap();
+    let (second_message, _) = responder.step_1(first_message).unwrap();
+
+    assert_ne!(first_message, fixed_encoding(&first_message));
+    assert_ne!(second_message[..64], fixed_encoding(&second_message[..64]));
+    // The initiator derives the session from the encoding it sent.
+    initiator.step_2_with_now(second_message, 100).unwrap();
+}

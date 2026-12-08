@@ -90,7 +90,7 @@ where
     //
     // Performs authenticated encryption on the provided `data` buffer, modifying it in place to
     // contain the ciphertext. The encryption is performed using the current nonce and the AAD.
-    // The nonce is incremented after each successful encryption.
+    // The nonce is incremented after each encryption, whether it succeeds or not.
     fn encrypt_with_ad<T: Buffer>(&mut self, ad: &[u8], data: &mut T) -> Result<(), Error> {
         // The Noise spec reserves nonce 2^64-1: once the counter reaches it, fail instead of
         // using it or wrapping back to 0.
@@ -98,19 +98,14 @@ where
             return Err(Error);
         }
         let n = self.nonce_to_bytes();
+        let Some(c) = self.get_cipher() else {
+            return Ok(());
+        };
+        let result = c.encrypt(&n, ad, data);
+        // A failed encryption may already have written keystream into `data`, so its nonce is
+        // spent too.
         self.set_n(self.get_n() + 1);
-        if let Some(c) = self.get_cipher() {
-            match c.encrypt(&n, ad, data) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    self.set_n(self.get_n() - 1);
-                    Err(e)
-                }
-            }
-        } else {
-            self.set_n(self.get_n() - 1);
-            Ok(())
-        }
+        result
     }
 
     // Decrypts the data in place using the cipher and AAD (`ad`).
@@ -232,5 +227,49 @@ mod test {
         assert!(cipher.encrypt(&mut data).is_err());
         assert!(cipher.decrypt(&mut data).is_err());
         assert_eq!(cipher.get_n(), u64::MAX);
+    }
+
+    // Holds the message but has no room for the tag.
+    struct NoRoomForTag(alloc::vec::Vec<u8>);
+
+    impl AsRef<[u8]> for NoRoomForTag {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl AsMut<[u8]> for NoRoomForTag {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    impl Buffer for NoRoomForTag {
+        fn extend_from_slice(&mut self, _: &[u8]) -> Result<(), Error> {
+            Err(Error)
+        }
+
+        fn truncate(&mut self, len: usize) {
+            self.0.truncate(len)
+        }
+    }
+
+    #[test]
+    fn failed_encryption_spends_its_nonce() {
+        let key = [7u8; 32];
+        let new_cipher = || Cipher::from_key_and_cipher(key, ChaCha20Poly1305::new(&key.into()));
+        let mut sender = new_cipher();
+
+        assert!(sender
+            .encrypt(&mut NoRoomForTag(alloc::vec![1u8, 2, 3]))
+            .is_err());
+        let mut sent = alloc::vec![4u8, 5, 6];
+        sender.encrypt(&mut sent).unwrap();
+
+        assert!(new_cipher().decrypt(&mut sent.clone()).is_err());
+        let mut receiver = new_cipher();
+        receiver.set_n(1);
+        receiver.decrypt(&mut sent).unwrap();
+        assert_eq!(sent, [4u8, 5, 6]);
     }
 }
