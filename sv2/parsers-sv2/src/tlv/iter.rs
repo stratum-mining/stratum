@@ -1,11 +1,11 @@
 //! TLV iterator for parsing byte streams.
 
-use super::{Tlv, TlvError, TLV_HEADER_SIZE};
+use super::{Tlv, TlvError};
 
 /// Iterator over TLV fields in a byte buffer.
 ///
-/// Lazily decodes TLV fields as the iterator is consumed. Stops iteration
-/// on the first decode error or when no more complete TLV headers can be read.
+/// Lazily decodes TLV fields as the iterator is consumed. Ends when every byte has been read, and
+/// yields an error, then ends, if the remaining bytes are not a complete TLV.
 pub struct TlvIter<'a> {
     data: &'a [u8],
     offset: usize,
@@ -22,8 +22,7 @@ impl<'a> Iterator for TlvIter<'a> {
     type Item = Result<Tlv, TlvError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Check if we have enough data for a TLV header
-        if self.offset + TLV_HEADER_SIZE > self.data.len() {
+        if self.offset == self.data.len() {
             return None;
         }
 
@@ -45,6 +44,7 @@ impl<'a> Iterator for TlvIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tlv::TLV_HEADER_SIZE;
     use alloc::vec::Vec;
 
     extern crate alloc;
@@ -73,20 +73,21 @@ mod tests {
     }
 
     #[test]
-    fn test_tlv_iter_error_stops_iteration() {
-        // Create a buffer with one valid TLV and then corrupt data
+    fn test_tlv_iter_rejects_a_partial_header() {
         let tlv1 = Tlv::new(0x0002, 0x01, b"worker1".to_vec()).unwrap();
-        let mut buffer = tlv1.encode().unwrap();
 
-        // Add incomplete TLV header (only 3 bytes)
-        buffer.extend_from_slice(&[0x03, 0x00, 0x01]);
+        for partial in 1..TLV_HEADER_SIZE {
+            let mut buffer = tlv1.encode().unwrap();
+            buffer.extend_from_slice(&[0x03, 0x00, 0x01, 0x00][..partial]);
 
-        let mut iter = TlvIter::new(&buffer);
+            let mut iter = TlvIter::new(&buffer);
 
-        // First TLV should be valid
-        assert_eq!(iter.next().unwrap().unwrap(), tlv1);
-
-        // Second should be None (incomplete header)
-        assert!(iter.next().is_none());
+            assert_eq!(iter.next().unwrap().unwrap(), tlv1);
+            assert_eq!(
+                iter.next(),
+                Some(Err(TlvError::BufferTooShort(partial, TLV_HEADER_SIZE)))
+            );
+            assert!(iter.next().is_none());
+        }
     }
 }

@@ -35,6 +35,10 @@ pub enum TlvError {
         /// Actual length of the value.
         actual: usize,
     },
+
+    /// The frame carries more TLV fields of one negotiated extension than an extension can
+    /// define.
+    TooManyFields,
 }
 
 impl fmt::Display for TlvError {
@@ -63,6 +67,10 @@ impl fmt::Display for TlvError {
                 f,
                 "TLV length field declares {} bytes, the value is {} bytes long",
                 declared, actual
+            ),
+            TlvError::TooManyFields => write!(
+                f,
+                "Frame carries more TLV fields of one extension than an extension can define"
             ),
         }
     }

@@ -1,6 +1,12 @@
 #[derive(Debug)]
 pub enum ParserError {
     UnexpectedMessage(u8),
+    /// The frame's extension type is one this crate does not know. Contains the extension type,
+    /// without the channel_msg bit.
+    ///
+    /// The Sv2 specification has such a frame discarded and ignored by the device it is meant
+    /// for, and forwarded by a proxy when its channel_msg bit is set.
+    UnknownExtension(u16),
     BadPayloadSize(framing_sv2::Error),
     UnexpectedPoolMessage,
     BinaryError(binary_sv2::Error),
@@ -42,6 +48,9 @@ impl core::fmt::Display for ParserError {
         match self {
             ParserError::UnexpectedMessage(msg_type) => {
                 write!(f, "Unexpected message type: {msg_type}")
+            }
+            ParserError::UnknownExtension(extension_type) => {
+                write!(f, "Unknown extension type: {extension_type:#06x}")
             }
             ParserError::BadPayloadSize(e) => write!(f, "Bad payload size: {e}"),
             ParserError::UnexpectedPoolMessage => write!(f, "Unexpected pool message"),
