@@ -4,8 +4,8 @@
 
 use super::TlvError;
 use crate::binary_sv2::{self, Deserialize, Serialize};
-use alloc::{string::String, vec::Vec};
-use core::fmt::{self, Write};
+use alloc::vec::Vec;
+use core::fmt;
 
 extern crate alloc;
 
@@ -42,7 +42,9 @@ impl Type {
 /// - Value (variable): Raw byte data
 ///
 /// Total size: 5 bytes (TLV header) + value length
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Display` and `Debug` print the value as hex, cut down to its first 255 bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tlv {
     /// TLV type (extension_type + field_type)
     pub r#type: Type,
@@ -161,33 +163,41 @@ impl fmt::Display for Tlv {
             self.r#type.extension_type,
             self.r#type.field_type,
             self.length,
-            value_to_string(&self.value)
+            HexPrefix(&self.value)
         )
     }
 }
 
-/// Helper function to convert TLV value bytes to a human-readable string.
-fn value_to_string(bytes: &[u8]) -> String {
-    match core::str::from_utf8(bytes) {
-        Ok(s) => {
-            // Check if the string is printable ASCII/UTF-8
-            if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
-                alloc::format!("\"{}\"", s)
-            } else {
-                bytes_to_hex(bytes)
-            }
-        }
-        Err(_) => bytes_to_hex(bytes),
+impl fmt::Debug for Tlv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tlv")
+            .field("type", &self.r#type)
+            .field("length", &self.length)
+            .field("value", &format_args!("{}", HexPrefix(&self.value)))
+            .finish()
     }
 }
 
-/// Helper function to convert bytes to hex string representation.
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut hex = String::from("0x");
-    for byte in bytes {
-        let _ = write!(&mut hex, "{:02x}", byte);
+/// Longest prefix of a value, in bytes, that `Display` and `Debug` hex-encode.
+const MAX_DISPLAY_BYTES: usize = 255;
+
+/// Hex-encodes at most [`MAX_DISPLAY_BYTES`] bytes, followed by how many hex characters were left
+/// out.
+struct HexPrefix<'a>(&'a [u8]);
+
+impl fmt::Display for HexPrefix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = self.0.len().min(MAX_DISPLAY_BYTES);
+        f.write_str("0x")?;
+        for byte in &self.0[..shown] {
+            write!(f, "{byte:02x}")?;
+        }
+        let truncated = (self.0.len() - shown) * 2;
+        if truncated > 0 {
+            write!(f, "…<truncated {truncated} chars>")?;
+        }
+        Ok(())
     }
-    hex
 }
 
 #[cfg(test)]
