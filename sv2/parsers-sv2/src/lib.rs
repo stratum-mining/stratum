@@ -702,8 +702,9 @@ impl AnyMessage<'_> {
 /// # Errors
 ///
 /// Returns [`ParserError::TlvError`] if the bytes following the message are not a sequence of
-/// complete TLV fields, whether or not their extensions are negotiated. With an empty
-/// `negotiated_extensions` no TLV field is checked.
+/// complete TLV fields, whether or not their extensions are negotiated, and if the frame carries
+/// more than 256 fields of one negotiated extension, the number of field types an extension can
+/// define. With an empty `negotiated_extensions` no TLV field is checked.
 ///
 /// Returns [`ParserError::PayloadLengthMismatch`] if the payload is not exactly as long as the
 /// header declares, and [`ParserError::ChannelBitMismatch`] if the header's channel_msg bit
@@ -733,13 +734,7 @@ fn extract_tlv_fields(
         return Ok(None);
     };
 
-    let mut tlvs = Vec::new();
-    for tlv in TlvList::from_bytes(remainder).iter() {
-        let tlv = tlv?;
-        if negotiated_extensions.contains(&tlv.r#type.extension_type) {
-            tlvs.push(tlv);
-        }
-    }
+    let tlvs = TlvList::from_bytes(remainder).for_extensions(negotiated_extensions)?;
     Ok((!tlvs.is_empty()).then_some(tlvs))
 }
 

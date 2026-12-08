@@ -2,10 +2,13 @@
 
 use super::{iter::TlvIter, Tlv, TlvError};
 use crate::binary_sv2::{GetSize, Serialize};
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use framing_sv2::{SV2_FRAME_HEADER_SIZE, SV2_FRAME_MAX_PAYLOAD_SIZE};
 
 extern crate alloc;
+
+/// Number of field types the one-byte `field_type` gives an extension.
+const MAX_FIELDS_PER_EXTENSION: usize = u8::MAX as usize + 1;
 
 /// A collection of TLV fields that can be used for both parsing and building.
 ///
@@ -58,14 +61,29 @@ impl<'a> TlvList<'a> {
     /// Collects TLVs that match the negotiated extension types.
     ///
     /// Filters TLVs by extension_type, keeping only those present in the
-    /// `negotiated` list. Skips any decode errors.
-    pub fn for_extensions(&self, negotiated: &[u16]) -> Vec<Tlv> {
-        self.iter()
-            .filter_map(|r| match r {
-                Ok(tlv) if negotiated.contains(&tlv.r#type.extension_type) => Some(tlv),
-                _ => None,
-            })
-            .collect()
+    /// `negotiated` list.
+    ///
+    /// # Errors
+    ///
+    /// Returns the decode error of a TLV that is not complete, whether or not its extension is
+    /// negotiated, and [`TlvError::TooManyFields`] if the list holds more than 256 fields of one
+    /// negotiated extension, the number of field types an extension can define.
+    pub fn for_extensions(&self, negotiated: &[u16]) -> Result<Vec<Tlv>, TlvError> {
+        let mut tlvs = Vec::new();
+        let mut fields_per_extension = BTreeMap::new();
+        for tlv in self.iter() {
+            let tlv = tlv?;
+            let extension_type = tlv.r#type.extension_type;
+            if negotiated.contains(&extension_type) {
+                let fields = fields_per_extension.entry(extension_type).or_insert(0);
+                if *fields == MAX_FIELDS_PER_EXTENSION {
+                    return Err(TlvError::TooManyFields);
+                }
+                *fields += 1;
+                tlvs.push(tlv);
+            }
+        }
+        Ok(tlvs)
     }
 
     /// Finds the first TLV matching the specified extension and field type.
@@ -291,7 +309,7 @@ mod tests {
 
         let list = TlvList::from_bytes(&buffer);
         let negotiated = vec![0x0002];
-        let tlvs = list.for_extensions(&negotiated);
+        let tlvs = list.for_extensions(&negotiated).unwrap();
 
         assert_eq!(tlvs.len(), 2);
         assert_eq!(tlvs[0], tlv1);
