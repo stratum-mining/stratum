@@ -701,9 +701,9 @@ impl AnyMessage<'_> {
 ///
 /// # Errors
 ///
-/// Returns [`ParserError::TlvError`] if a TLV field declares more bytes than the payload has
-/// left, whether or not its extension is negotiated. With an empty `negotiated_extensions` no
-/// TLV field is checked.
+/// Returns [`ParserError::TlvError`] if the bytes following the message are not a sequence of
+/// complete TLV fields, whether or not their extensions are negotiated. With an empty
+/// `negotiated_extensions` no TLV field is checked.
 ///
 /// Returns [`ParserError::PayloadLengthMismatch`] if the payload is not exactly as long as the
 /// header declares, and [`ParserError::ChannelBitMismatch`] if the header's channel_msg bit
