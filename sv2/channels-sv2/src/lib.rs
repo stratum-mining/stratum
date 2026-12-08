@@ -53,10 +53,41 @@ pub const MAX_SCRIPT_SIG_SIZE: usize = 100;
 /// Worst-case chain-tip lifetime, in minutes, assumed when bounding the accepted-share dedup
 /// cache (`seen_shares`).
 ///
-/// `seen_shares` only needs to hold shares for the lifetime of one chain tip (it is flushed
-/// whenever the tip's `prev_hash` changes), and 10 hours is far beyond any realistic block
-/// interval, so the resulting cap is unreachable by a well-behaved channel.
+/// `seen_shares` holds the shares of the current chain tip and of the
+/// [`PAST_PREV_HASHES`] tips left before it, and 10 hours is far beyond the time that many
+/// realistic block intervals add up to, so the resulting cap is unreachable by a well-behaved
+/// channel.
 pub const WORST_CASE_TIP_MINUTES: u64 = 600;
+
+/// Number of chain tips a channel has left whose accepted-share hashes it still retains for
+/// duplicate detection, on top of the current one. Server and client channels follow it alike.
+///
+/// A channel can return to a `prev_hash` it left, and a proof credited during the earlier visit
+/// must still be a duplicate then (see `set_prev_hash` on the `ShareAccounting` of each side).
+/// Only this many most recently left tips are remembered, so the application feeding the channel
+/// its chain tips must not let it return to any other tip it has been on, whichever way the tip
+/// reaches the channel.
+///
+/// Tips the application takes from its own view of the chain rarely come back, and one that
+/// does is usually one competing at the current height, or its parent. For the server
+/// `ExtendedChannel::on_set_custom_mining_job`, the client names the `prev_hash` and the channel
+/// moves to it as is, so the application must refuse a custom job on a `prev_hash` the channel
+/// has left more than this many distinct tips ago, counting every tip the channel was moved to,
+/// by a custom job or otherwise. How long the application keeps accepting custom jobs on a
+/// `prev_hash` after its own chain tip moved on decides how many tips a client can have custom
+/// jobs accepted on at one time: if that can be one tip and more than this many others, the
+/// client can take a channel through enough tips to have the first one forgotten, then back to
+/// it.
+///
+/// The count bounds tips, not hashes: on a server channel all retained hashes share the one
+/// budget derived by [`seen_shares_budget`], and on a client channel the one queue of
+/// `client::MAX_SEEN_SHARES`, so raising it does not raise the most hashes a channel can hold.
+/// A client channel evicts the oldest hash at that bound, so it can forget a proof of a tip it
+/// still remembers.
+/// It raises what a channel holds in steady state, which is this many tips' worth of shares,
+/// and on a server channel it brings the budget closer for a channel that outruns its expected
+/// share rate.
+pub const PAST_PREV_HASHES: usize = 3;
 
 /// Safety margin applied on top of the expected share rate when bounding the accepted-share
 /// dedup cache (`seen_shares`).
@@ -88,10 +119,11 @@ pub const MAX_SEEN_SHARES_CAP: usize = 1 << 20;
 ///                MIN_SEEN_SHARES_CAP, MAX_SEEN_SHARES_CAP)
 /// ```
 ///
-/// Sustaining more than [`SEEN_SHARES_MARGIN`]× the expected rate for
-/// [`WORST_CASE_TIP_MINUTES`] straight means the share rate has far outrun the channel's
-/// configured expectation with no tip transition in between — not a state to accommodate.
-/// This assumes mainnet-like block cadence: on networks where a tip can stay pinned past ~20
+/// The budget covers the hashes of the current chain tip and of the [`PAST_PREV_HASHES`]
+/// tips left before it, taken together. Accepting more than [`SEEN_SHARES_MARGIN`]× the
+/// expected rate for [`WORST_CASE_TIP_MINUTES`] across those tips means the share rate has far
+/// outrun the channel's configured expectation — not a state to accommodate. This assumes
+/// mainnet-like block cadence: on networks where those tips together can span more than ~20
 /// hours (regtest, an idle CI chain), an honest channel can walk into the budget, so such
 /// setups should raise the configured rate or treat the resulting channel closure as expected.
 ///

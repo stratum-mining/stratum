@@ -6,7 +6,9 @@
 
 extern crate alloc;
 use super::{HashMap, MAX_SEEN_SHARES};
+use crate::PAST_PREV_HASHES;
 use alloc::{collections::VecDeque, string::String};
+use binary_sv2::U256Owned;
 use bitcoin::hashes::sha256d::Hash;
 use mining_sv2::{
     ERROR_CODE_SUBMIT_SHARES_BAD_EXTRANONCE_SIZE, ERROR_CODE_SUBMIT_SHARES_DIFFICULTY_TOO_LOW,
@@ -99,11 +101,18 @@ pub enum ShareValidationError {
 ///
 /// # Duplicate detection is bounded, and its overflow is an accepted replay window
 ///
-/// `seen_shares` holds at most [`MAX_SEEN_SHARES`] validated hashes per `prev_hash`, evicting
-/// oldest-first. After that many validated shares under one still-current `prev_hash`, a replay
-/// of an evicted share passes [`is_share_seen`](Self::is_share_seen) again and is validated (and
-/// forwarded) a second time. This is deliberate: clients do not fail hard at the bound the way
-/// server channels do, because
+/// A chain tip change does not clear `seen_shares`. Hashes of different `prev_hash`es never
+/// collide, as the header commits to it, and a channel can return to a `prev_hash` it left (a
+/// reorg, competing blocks at the same height), where a job that commits to the same coinbase
+/// and merkle path as an earlier one reproduces the same headers. So the hashes validated under
+/// the current `prev_hash` and under the [`PAST_PREV_HASHES`] most recently left ones are
+/// kept, and those of a `prev_hash` are dropped once it is no longer among them, see
+/// [`set_prev_hash`](Self::set_prev_hash). This is the rule server channels follow.
+///
+/// On top of that, `seen_shares` holds at most [`MAX_SEEN_SHARES`] hashes, evicting
+/// oldest-first. After that many further validated shares, a replay of an evicted share passes
+/// [`is_share_seen`](Self::is_share_seen) again and is validated (and forwarded) a second time.
+/// This is deliberate: clients do not fail hard at the bound the way server channels do, because
 ///
 /// - the target is upstream-controlled, so no bound derived from an expected share rate can
 ///   constrain a hostile upstream; the flat, device-affordable [`MAX_SEEN_SHARES`] is the only
@@ -128,14 +137,23 @@ pub struct ShareAccounting {
     validated_shares: u32,
     validated_work_sum: f64,
     rejected_shares: HashMap<String, u32>, // <error_code, count>
-    // Accepted share hashes, oldest at the front; bounded by `MAX_SEEN_SHARES`.
+    // Accepted share hashes, oldest at the front; bounded by `MAX_SEEN_SHARES`. Each one carries
+    // the tag of the prev_hash it was validated under, see `prev_hashes`.
     // A flat `VecDeque` rather than a set plus a companion order queue: storing each hash once
     // halves the footprint that matters on embedded targets, and scanning 4 096 contiguous
-    // hashes per share is negligible at client share rates.
-    seen_shares: VecDeque<Hash>,
+    // entries per share is negligible at client share rates.
+    seen_shares: VecDeque<(u8, Hash)>,
+    // The prev_hashes whose hashes are retained, each with the tag its hashes carry in
+    // `seen_shares`: the current one last, before it the ones the channel left, least recently
+    // left first. At most `PAST_PREV_HASHES + 1` entries, so a one-byte tag is never short
+    // of a free value (asserted below).
+    prev_hashes: VecDeque<(U256Owned, u8)>,
     best_diff: f64,
     blocks_found: u32,
 }
+
+// `set_prev_hash` needs a free tag while `PAST_PREV_HASHES + 1` prev_hashes hold one
+const _: () = assert!(PAST_PREV_HASHES < u8::MAX as usize);
 
 impl Default for ShareAccounting {
     fn default() -> Self {
@@ -155,6 +173,7 @@ impl ShareAccounting {
 
             rejected_shares: HashMap::new(),
             seen_shares: VecDeque::new(),
+            prev_hashes: VecDeque::new(),
             best_diff: 0.0,
             blocks_found: 0,
         }
@@ -233,27 +252,53 @@ impl ShareAccounting {
         self.last_share_sequence_number = share_sequence_number;
         self.validated_shares = self.validated_shares.saturating_add(1);
         self.validated_work_sum += share_work;
-        if !self.seen_shares.contains(&share_hash) {
-            // evict before inserting, so the queue never exceeds the bound even transiently and
-            // its backing allocation settles at exactly `MAX_SEEN_SHARES` entries
+        if !self.is_share_seen(share_hash) {
+            // evict before inserting, so the queue never exceeds the bound even transiently
             if self.seen_shares.len() == MAX_SEEN_SHARES {
                 self.seen_shares.pop_front();
             }
-            self.seen_shares.push_back(share_hash);
+            // a hash validated before the first prev_hash is set gets the tag that prev_hash
+            // will be given
+            let tag = self.prev_hashes.back().map_or(0, |(_, tag)| *tag);
+            self.seen_shares.push_back((tag, share_hash));
         }
     }
 
-    /// Clears the set of seen share hashes.
+    /// Tells the accounting which `prev_hash` the channel is on.
     ///
-    /// Must be called whenever the chain tip's `prev_hash` changes, and only then. Validated
-    /// hashes are retained for as long as `prev_hash` is unchanged: job IDs are not committed
-    /// into the block header, so a job replaced under the same `prev_hash` commits to the same
-    /// header space as its predecessor, and flushing then would let a proof that was already
-    /// validated (and forwarded) be validated again under the new job ID. This is also what
-    /// makes the seen-shares cap per-`prev_hash`: the queue only ever holds the shares validated
-    /// while one `prev_hash` was current.
-    pub fn flush_seen_shares(&mut self) {
-        self.seen_shares.clear();
+    /// The hashes validated under the `prev_hash` the channel leaves are kept, so that a share
+    /// validated there is still a duplicate if the channel returns to it. Only the hashes of the
+    /// current `prev_hash` and of the [`PAST_PREV_HASHES`] most recently left ones are
+    /// kept: when a `prev_hash` is no longer among them, its hashes are dropped. Setting the
+    /// current `prev_hash` again changes nothing.
+    ///
+    /// The channels call this on every chain tip they are given.
+    pub fn set_prev_hash(&mut self, prev_hash: U256Owned) {
+        if self
+            .prev_hashes
+            .back()
+            .is_some_and(|(current, _)| *current == prev_hash)
+        {
+            return;
+        }
+        let returning = self
+            .prev_hashes
+            .iter()
+            .position(|(past, _)| *past == prev_hash)
+            .and_then(|i| self.prev_hashes.remove(i));
+        let tag = match returning {
+            Some((_, tag)) => tag,
+            // the hashes of a forgotten prev_hash left the queue with it, so its tag is free
+            None => (0..=u8::MAX)
+                .find(|tag| self.prev_hashes.iter().all(|(_, used)| used != tag))
+                .unwrap_or_default(),
+        };
+        self.prev_hashes.push_back((prev_hash, tag));
+        if self.prev_hashes.len() > PAST_PREV_HASHES + 1 {
+            if let Some((_, forgotten)) = self.prev_hashes.pop_front() {
+                self.seen_shares.retain(|(tag, _)| *tag != forgotten);
+            }
+        }
     }
 
     /// Returns the sequence number of the last share received.
@@ -314,10 +359,10 @@ impl ShareAccounting {
 
     /// Checks if the given share hash has already been seen (duplicate detection).
     ///
-    /// The underlying queue holds at most [`MAX_SEEN_SHARES`] hashes (oldest evicted first) and
-    /// is flushed whenever the chain tip's `prev_hash` changes.
+    /// The underlying queue holds at most [`MAX_SEEN_SHARES`] validated hashes (oldest evicted
+    /// first), of the `prev_hash`es [`set_prev_hash`](Self::set_prev_hash) retains.
     pub fn is_share_seen(&self, share_hash: Hash) -> bool {
-        self.seen_shares.contains(&share_hash)
+        self.seen_shares.iter().any(|(_, seen)| *seen == share_hash)
     }
 
     /// Returns the highest difficulty among all accepted shares.
@@ -347,7 +392,10 @@ impl ShareAccounting {
 
 #[cfg(test)]
 mod tests {
-    use super::{alloc::format, ShareAccounting, MAX_SEEN_SHARES, UNKNOWN_ERROR_CODE};
+    use super::{
+        alloc::format, ShareAccounting, U256Owned, MAX_SEEN_SHARES, PAST_PREV_HASHES,
+        UNKNOWN_ERROR_CODE,
+    };
     use bitcoin::hashes::Hash as _;
 
     #[test]
@@ -436,7 +484,13 @@ mod tests {
 
         // flood past the bound with unique hashes, as an adversarial upstream advertising a
         // trivial target would
+        // the prev_hash changes on the way: the bound and the eviction order are those of the
+        // one queue, not of each prev_hash
+        accounting.set_prev_hash([1; 32].into());
         for i in 0..cap + overflow {
+            if i == cap / 2 {
+                accounting.set_prev_hash([2; 32].into());
+            }
             accounting.track_validated_share(i, hash(i), 1.0);
         }
 
@@ -448,9 +502,53 @@ mod tests {
         for i in overflow..cap + overflow {
             assert!(accounting.is_share_seen(hash(i)));
         }
+    }
 
-        // a chain-tip transition clears both the set and the eviction order
-        accounting.flush_seen_shares();
-        assert_eq!(accounting.seen_shares.len(), 0);
+    #[test]
+    fn seen_shares_follow_the_retained_prev_hashes() {
+        fn hash(i: u32) -> bitcoin::hashes::sha256d::Hash {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            <bitcoin::hashes::sha256d::Hash as bitcoin::hashes::Hash>::from_slice(&bytes).unwrap()
+        }
+        fn tip(i: u32) -> U256Owned {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            bytes.into()
+        }
+
+        let mut accounting = ShareAccounting::new();
+
+        // a hash validated before the first prev_hash is set belongs to it
+        accounting.track_validated_share(0, hash(0), 1.0);
+        accounting.set_prev_hash(tip(0));
+        accounting.set_prev_hash(tip(0));
+
+        // one hash per prev_hash, over more prev_hashes than there are tags: each stays seen
+        // while its prev_hash is the current one or among the PAST_PREV_HASHES left
+        // before it, and is dropped right after
+        let past = PAST_PREV_HASHES as u32;
+        for i in 1..=600 {
+            accounting.set_prev_hash(tip(i));
+            accounting.track_validated_share(i, hash(i), 1.0);
+            for kept in i.saturating_sub(past)..=i {
+                assert!(accounting.is_share_seen(hash(kept)));
+            }
+            if let Some(forgotten) = i.checked_sub(past + 1) {
+                assert!(!accounting.is_share_seen(hash(forgotten)));
+            }
+            assert!(accounting.seen_shares.len() <= PAST_PREV_HASHES + 1);
+        }
+
+        // returning to a retained prev_hash makes it the most recently used one, so it
+        // outlives the ones left before the return
+        accounting.set_prev_hash(tip(600 - past));
+        for i in 601..=600 + past {
+            accounting.set_prev_hash(tip(i));
+            assert!(accounting.is_share_seen(hash(600 - past)));
+        }
+        assert!(!accounting.is_share_seen(hash(600)));
+        accounting.set_prev_hash(tip(601 + past));
+        assert!(!accounting.is_share_seen(hash(600 - past)));
     }
 }

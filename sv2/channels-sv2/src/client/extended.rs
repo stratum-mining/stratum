@@ -218,7 +218,10 @@ impl ExtendedChannel {
     /// go stale rather than stay validatable against a header the miner was never assigned.
     pub fn set_chain_tip(&mut self, chain_tip: ChainTip) {
         match &self.chain_tip {
-            None => self.chain_tip = Some(chain_tip),
+            None => {
+                self.share_accounting.set_prev_hash(chain_tip.prev_hash());
+                self.chain_tip = Some(chain_tip);
+            }
             Some(current) if *current == chain_tip => {}
             Some(_) => self.update_chain_tip(chain_tip),
         }
@@ -709,22 +712,17 @@ impl ExtendedChannel {
     /// - Retires the previously active job as stale, leaving the channel with no active job until
     ///   the next job message arrives.
     /// - Marks all past jobs as stale and clears them.
-    /// - Clears all seen shares if `prev_hash` changed, as shares for the previous chain tip will
-    ///   be rejected as stale; a repeated `prev_hash` keeps them, see
-    ///   [`ShareAccounting::flush_seen_shares`].
+    /// - Keeps seen shares as [`ShareAccounting::set_prev_hash`] describes.
     pub fn on_chain_tip_update(&mut self, chain_tip: ChainTip) -> Result<(), ExtendedChannelError> {
         self.update_chain_tip(chain_tip);
         Ok(())
     }
 
     // Moves the channel onto `chain_tip`: future jobs are dropped, the active and past jobs go
-    // stale, retired extranonce prefixes are pruned and seen shares are flushed if `prev_hash`
-    // changed.
+    // stale and retired extranonce prefixes are pruned. Seen shares are kept as
+    // ShareAccounting::set_prev_hash describes.
     fn update_chain_tip(&mut self, chain_tip: ChainTip) {
-        let is_new_prev_hash = self
-            .chain_tip
-            .as_ref()
-            .is_some_and(|previous| previous.prev_hash() != chain_tip.prev_hash());
+        self.share_accounting.set_prev_hash(chain_tip.prev_hash());
         self.chain_tip = Some(chain_tip);
 
         // all other future jobs are now useless
@@ -749,11 +747,6 @@ impl ExtendedChannel {
         // the jobs that just went stale can no longer accept shares, so any retired extranonce
         // prefix they were the last reference to is now releasable
         self.prune_retired_extranonce_prefixes();
-
-        // hashes are retained while prev_hash is unchanged, see ShareAccounting::flush_seen_shares
-        if is_new_prev_hash {
-            self.share_accounting.flush_seen_shares();
-        }
     }
 
     /// Handles a [`SetNewPrevHash`](SetNewPrevHashMp) message from upstream.
@@ -764,9 +757,7 @@ impl ExtendedChannel {
     ///   untouched.
     /// - If it is a future job, activates it as the current job.
     /// - Marks the previously active job and all past jobs as stale, and clears past jobs.
-    /// - Clears all seen shares if `prev_hash` changed, as shares for the previous chain tip will
-    ///   be rejected as stale; a repeated `prev_hash` keeps them, see
-    ///   [`ShareAccounting::flush_seen_shares`].
+    /// - Keeps seen shares as [`ShareAccounting::set_prev_hash`] describes.
     /// - Updates the chain tip for the channel.
     pub fn on_set_new_prev_hash(
         &mut self,
@@ -812,15 +803,8 @@ impl ExtendedChannel {
         // prefix they were the last reference to is now releasable
         self.prune_retired_extranonce_prefixes();
 
-        // hashes are retained while prev_hash is unchanged, see ShareAccounting::flush_seen_shares
-        if self
-            .chain_tip
-            .as_ref()
-            .is_some_and(|chain_tip| chain_tip.prev_hash() != set_new_prev_hash.prev_hash)
-        {
-            self.share_accounting.flush_seen_shares();
-        }
-
+        self.share_accounting
+            .set_prev_hash(set_new_prev_hash.prev_hash.clone());
         self.chain_tip = Some(set_new_prev_hash.into());
 
         Ok(())
@@ -841,10 +825,12 @@ impl ExtendedChannel {
     ///   difficulty: the job difficulty when the hash meets the job target, otherwise the
     ///   network difficulty.
     /// - Maintains local share accounting for later reconciliation with upstream acknowledgements.
-    ///   Duplicate detection is bounded at [`MAX_SEEN_SHARES`](crate::client::MAX_SEEN_SHARES)
-    ///   validated shares per `prev_hash` (oldest evicted first), so an evicted share can be
-    ///   validated again; see [`ShareAccounting`] for why this replay window is accepted on
-    ///   clients.
+    ///   Duplicate detection has two limits. It covers the current `prev_hash` and the
+    ///   [`PAST_PREV_HASHES`](crate::PAST_PREV_HASHES) most recently left, see
+    ///   [`ShareAccounting::set_prev_hash`], and within them the last
+    ///   [`MAX_SEEN_SHARES`](crate::client::MAX_SEEN_SHARES) validated shares (oldest evicted
+    ///   first). A share past either limit can be validated again; see [`ShareAccounting`] for
+    ///   why this replay window is accepted on clients.
     pub fn validate_share(
         &mut self,
         share: SubmitSharesExtendedOwned,
@@ -3478,6 +3464,46 @@ mod tests {
             Err(ShareValidationError::DuplicateShare(_))
         ));
         assert_eq!(channel.get_share_accounting().get_validated_shares(), 1);
+
+        // the channel leaves the tip and returns to it: the job of the returning tip commits to
+        // the same headers again, so the proof validated during the first visit stays a
+        // duplicate
+        channel.on_new_extended_mining_job(future_job(3)).unwrap();
+        channel
+            .on_set_new_prev_hash(SetNewPrevHashMp {
+                prev_hash: [7; 32].into(),
+                ..set_new_prev_hash(3)
+            })
+            .unwrap();
+        channel.on_new_extended_mining_job(future_job(4)).unwrap();
+        channel.on_set_new_prev_hash(set_new_prev_hash(4)).unwrap();
+        assert!(matches!(
+            channel.validate_share(share(2, 4)),
+            Err(ShareValidationError::DuplicateShare(_))
+        ));
+        assert_eq!(channel.get_share_accounting().get_validated_shares(), 1);
+
+        // only the PAST_PREV_HASHES most recently left tips are remembered: once the
+        // channel has been on one more than that since, the proof is validated again. these
+        // tips reach the channel the other way, as chain tip updates
+        let other_tips = crate::PAST_PREV_HASHES as u8 + 1;
+        for i in 0..other_tips {
+            channel
+                .on_chain_tip_update(ChainTip::new([10 + i; 32].into(), 453040064, 1745596970))
+                .unwrap();
+        }
+        let job_id = 5;
+        channel
+            .on_new_extended_mining_job(future_job(job_id))
+            .unwrap();
+        channel
+            .on_set_new_prev_hash(set_new_prev_hash(job_id))
+            .unwrap();
+        assert!(matches!(
+            channel.validate_share(share(3, job_id)),
+            Ok(ShareValidationResult::Valid(_))
+        ));
+        assert_eq!(channel.get_share_accounting().get_validated_shares(), 2);
     }
 
     // An immediately-active job whose coinbase carries a 32-byte extranonce.

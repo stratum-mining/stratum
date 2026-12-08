@@ -19,8 +19,9 @@
 //! issue `SubmitShares.Success` or `SubmitShares.Error` messages. Not intended for use by mining
 //! clients.
 
+use binary_sv2::U256Owned;
 use bitcoin::hashes::sha256d::Hash;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The outcome of share validation, from the perspective of a Mining Server.
 ///
@@ -77,9 +78,9 @@ pub enum ShareValidationError {
     /// Forgetting a still-valid hash would re-enable duplicate-share replay (double-counted
     /// shares are payout fraud), so on the server side the budget is a hard limit rather than an
     /// eviction threshold. Reaching it means the share rate has far outrun the channel's
-    /// configured expectation for an entire worst-case tip (see [`crate::seen_shares_budget`],
-    /// including its block-cadence assumption), so the embedding application should close the
-    /// channel.
+    /// configured expectation across the retained chain tips (see
+    /// [`crate::seen_shares_budget`], including its block-cadence assumption), so the embedding
+    /// application should close the channel.
     SeenSharesBudgetExhausted,
 }
 
@@ -98,7 +99,12 @@ pub struct ShareAccounting {
     last_batch_work_sum: f64,
     batch_acknowledged: bool,
     share_batch_size: usize,
+    // hashes accepted under `prev_hash`
     seen_shares: HashSet<Hash>,
+    prev_hash: Option<U256Owned>,
+    // hashes accepted under the prev_hashes the channel left, least recently left first; at most
+    // `PAST_PREV_HASHES` entries
+    past_seen_shares: VecDeque<(U256Owned, HashSet<Hash>)>,
     seen_shares_budget: usize,
     best_diff: f64,
     blocks_found: u32,
@@ -124,6 +130,8 @@ impl ShareAccounting {
             batch_acknowledged: false,
             share_batch_size,
             seen_shares: HashSet::new(),
+            prev_hash: None,
+            past_seen_shares: VecDeque::new(),
             seen_shares_budget,
             best_diff: 0.0,
             blocks_found: 0,
@@ -173,20 +181,53 @@ impl ShareAccounting {
         }
     }
 
-    /// Clears the set of seen share hashes.
+    /// Tells the accounting which `prev_hash` the shares accepted from now on are mined on.
     ///
-    /// Must be called whenever the chain tip's `prev_hash` changes, and only then. Accepted
-    /// hashes are retained for as long as `prev_hash` is unchanged: job and template IDs are not
-    /// committed into the block header, so a job replaced under the same `prev_hash` commits to
-    /// the same header space as its predecessor, and flushing then would let a proof that was
-    /// already credited be credited again under the new job ID. This is also what makes the
-    /// seen-shares budget per-`prev_hash`: the set only ever holds the shares accepted while one
-    /// `prev_hash` was current.
-    pub fn flush_seen_shares(&mut self) {
-        self.seen_shares.clear();
+    /// Must be called whenever the channel's chain tip is set. Setting the current `prev_hash`
+    /// again changes nothing: job and template IDs are not committed into the block header, so a
+    /// job replaced under the same `prev_hash` commits to the same header space as its
+    /// predecessor.
+    ///
+    /// A different `prev_hash` sets the current hashes aside instead of discarding them, and
+    /// brings back the ones accepted under the new `prev_hash` if the channel has been on it
+    /// before: a chain tip can come back (a reorg, competing blocks at the same height, a custom
+    /// job on another tip), and a job that commits to the same coinbase and merkle path as one
+    /// served during the earlier visit reproduces the same headers, so a proof credited then must
+    /// still be a duplicate. Hashes of different `prev_hash`es never collide, as the header
+    /// commits to it, so keeping them costs memory only.
+    ///
+    /// The hashes of the [`crate::PAST_PREV_HASHES`] most recently left `prev_hash`es are
+    /// kept; beyond that the least recently left one is forgotten, whatever its size. A
+    /// `prev_hash` is never forgotten to make room for hashes: retained hashes all count towards
+    /// the seen-shares budget, see
+    /// [`is_seen_shares_budget_exhausted`](Self::is_seen_shares_budget_exhausted).
+    pub fn set_prev_hash(&mut self, prev_hash: U256Owned) {
+        let Some(left) = self.prev_hash.replace(prev_hash.clone()) else {
+            // first tip: whatever was accepted before it is attributed to it
+            return;
+        };
+        if left == prev_hash {
+            return;
+        }
+        let returning = self
+            .past_seen_shares
+            .iter()
+            .position(|(past, _)| *past == prev_hash)
+            .and_then(|i| self.past_seen_shares.remove(i))
+            .map(|(_, hashes)| hashes)
+            .unwrap_or_default();
+        let left_hashes = core::mem::replace(&mut self.seen_shares, returning);
+        self.past_seen_shares.push_back((left, left_hashes));
+        if self.past_seen_shares.len() > crate::PAST_PREV_HASHES {
+            self.past_seen_shares.pop_front();
+        }
     }
 
     /// Returns `true` once the accepted-share dedup cache has reached its budget.
+    ///
+    /// The budget covers every retained hash: the ones accepted under the current `prev_hash`
+    /// and the ones kept for the `prev_hash`es the channel left (see
+    /// [`set_prev_hash`](Self::set_prev_hash)).
     ///
     /// Evicting a still-valid hash is never acceptable on a server (it would re-enable
     /// duplicate-share replay), so overflow is an explicit failure instead: share validation
@@ -194,7 +235,13 @@ impl ShareAccounting {
     /// should close the channel. The budget is unreachable by a well-behaved channel, see
     /// [`crate::seen_shares_budget`].
     pub fn is_seen_shares_budget_exhausted(&self) -> bool {
-        self.seen_shares.len() >= self.seen_shares_budget
+        let retained = self.seen_shares.len()
+            + self
+                .past_seen_shares
+                .iter()
+                .map(|(_, hashes)| hashes.len())
+                .sum::<usize>();
+        retained >= self.seen_shares_budget
     }
 
     /// Returns the sequence number of the last accepted share.
@@ -265,9 +312,10 @@ impl ShareAccounting {
 
     /// Checks if the share hash has already been accepted (duplicate detection).
     ///
-    /// The underlying set holds at most `seen_shares_budget` hashes (see
-    /// [`is_seen_shares_budget_exhausted`](Self::is_seen_shares_budget_exhausted)) and is flushed
-    /// whenever the chain tip's `prev_hash` changes.
+    /// Only the hashes accepted under the current `prev_hash` are looked up: the header commits
+    /// to `prev_hash`, so a share mined on it cannot match a hash accepted under another one.
+    /// Those are kept aside and looked up again once the channel returns to their `prev_hash`,
+    /// see [`set_prev_hash`](Self::set_prev_hash).
     pub fn is_share_seen(&self, share_hash: Hash) -> bool {
         self.seen_shares.contains(&share_hash)
     }
@@ -397,9 +445,43 @@ mod tests {
             assert!(accounting.is_share_seen(hash(i)));
         }
 
-        // a chain-tip transition resets the budget
-        accounting.flush_seen_shares();
-        assert!(!accounting.is_seen_shares_budget_exhausted());
+        // leaving the prev_hash frees nothing: its hashes are retained, and still count
+        accounting.set_prev_hash([1; 32].into());
+        accounting.set_prev_hash([2; 32].into());
+        assert!(accounting.is_seen_shares_budget_exhausted());
+        accounting.set_prev_hash([1; 32].into());
+        assert!(accounting.is_share_seen(hash(0)));
+    }
+
+    #[test]
+    fn seen_shares_survive_a_prev_hash_revisit_until_the_tip_is_forgotten() {
+        fn hash(i: u32) -> bitcoin::hashes::sha256d::Hash {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            <bitcoin::hashes::sha256d::Hash as bitcoin::hashes::Hash>::from_slice(&bytes).unwrap()
+        }
+        let tip = |i: u8| -> binary_sv2::U256Owned { [i; 32].into() };
+        let past_tips = crate::PAST_PREV_HASHES as u8;
+
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        // one hash per tip, hash i under tip i; tip 0 is then the least recently left
+        for i in 0..=past_tips {
+            accounting.set_prev_hash(tip(i));
+            accounting.update_share_accounting(1.0, i as u32, hash(i as u32));
+        }
+        // each tip's hashes come back with it, and returning displaces no other tip
+        for i in 0..=past_tips {
+            accounting.set_prev_hash(tip(i));
+            assert!(accounting.is_share_seen(hash(i as u32)));
+            assert!(!accounting.is_share_seen(hash((i as u32 + 1) % (past_tips as u32 + 1))));
+        }
+
+        // one tip more than is retained: the least recently left one (tip 0) is forgotten, the
+        // next one (tip 1) is not
+        accounting.set_prev_hash(tip(past_tips + 1));
+        accounting.set_prev_hash(tip(1));
+        assert!(accounting.is_share_seen(hash(1)));
+        accounting.set_prev_hash(tip(0));
         assert!(!accounting.is_share_seen(hash(0)));
     }
 }

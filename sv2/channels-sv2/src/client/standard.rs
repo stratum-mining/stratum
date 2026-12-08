@@ -158,24 +158,24 @@ impl StandardChannel {
     /// A first tip only initializes the channel, and setting the current tip again changes
     /// nothing. Replacing the tip with a different one is a chain-tip transition: future jobs are
     /// cleared, the active and past jobs go stale rather than stay validatable against a header
-    /// the miner was never assigned, and seen shares are flushed if `prev_hash` changed (a
-    /// repeated `prev_hash` keeps them, see [`ShareAccounting::flush_seen_shares`]).
+    /// the miner was never assigned. Seen shares are kept as [`ShareAccounting::set_prev_hash`]
+    /// describes.
     pub fn set_chain_tip(&mut self, chain_tip: ChainTip) {
         match &self.chain_tip {
-            None => self.chain_tip = Some(chain_tip),
+            None => {
+                self.share_accounting.set_prev_hash(chain_tip.prev_hash());
+                self.chain_tip = Some(chain_tip);
+            }
             Some(current) if *current == chain_tip => {}
             Some(_) => self.update_chain_tip(chain_tip),
         }
     }
 
     // Moves the channel onto `chain_tip`: future jobs are dropped, the active and past jobs go
-    // stale, retired extranonce prefixes are pruned and seen shares are flushed if `prev_hash`
-    // changed.
+    // stale and retired extranonce prefixes are pruned. Seen shares are kept as
+    // ShareAccounting::set_prev_hash describes.
     fn update_chain_tip(&mut self, chain_tip: ChainTip) {
-        let is_new_prev_hash = self
-            .chain_tip
-            .as_ref()
-            .is_some_and(|previous| previous.prev_hash() != chain_tip.prev_hash());
+        self.share_accounting.set_prev_hash(chain_tip.prev_hash());
         self.chain_tip = Some(chain_tip);
 
         // all other future jobs are now useless
@@ -198,11 +198,6 @@ impl StandardChannel {
         // the jobs that just went stale can no longer accept shares, so any retired extranonce
         // prefix they were the last reference to is now releasable
         self.prune_retired_extranonce_prefixes();
-
-        // hashes are retained while prev_hash is unchanged, see ShareAccounting::flush_seen_shares
-        if is_new_prev_hash {
-            self.share_accounting.flush_seen_shares();
-        }
     }
 
     /// Sets the extranonce prefix for the channel.
@@ -554,8 +549,7 @@ impl StandardChannel {
     /// - Clears all future jobs.
     /// - Marks the previously active job and all past jobs as stale (they are no longer valid for
     ///   share propagation).
-    /// - Clears past jobs, and the set of seen shares if `prev_hash` changed (a repeated
-    ///   `prev_hash` keeps them, see [`ShareAccounting::flush_seen_shares`]).
+    /// - Clears past jobs. Seen shares are kept as [`ShareAccounting::set_prev_hash`] describes.
     /// - Updates chain tip information. Returns error if no matching future job found, leaving
     ///   channel state untouched.
     pub fn on_set_new_prev_hash(
@@ -600,15 +594,8 @@ impl StandardChannel {
         // prefix they were the last reference to is now releasable
         self.prune_retired_extranonce_prefixes();
 
-        // hashes are retained while prev_hash is unchanged, see ShareAccounting::flush_seen_shares
-        if self
-            .chain_tip
-            .as_ref()
-            .is_some_and(|chain_tip| chain_tip.prev_hash() != set_new_prev_hash.prev_hash)
-        {
-            self.share_accounting.flush_seen_shares();
-        }
-
+        self.share_accounting
+            .set_prev_hash(set_new_prev_hash.prev_hash.clone());
         self.chain_tip = Some(set_new_prev_hash.into());
 
         Ok(())
@@ -622,10 +609,13 @@ impl StandardChannel {
     ///   is the referenced job's: the `SetNewPrevHash` timestamp for a job activated from the
     ///   future queue, or the value its own message advertised for an immediately-active job
     ///   (see [`MAX_FUTURE_BLOCK_TIME`] for why this upper bound is clockless).
-    /// - Updates share accounting state based on validation result. Duplicate detection is
-    ///   bounded at [`MAX_SEEN_SHARES`](crate::client::MAX_SEEN_SHARES) validated shares per
-    ///   `prev_hash` (oldest evicted first), so an evicted share can be validated again; see
-    ///   [`ShareAccounting`] for why this replay window is accepted on clients.
+    /// - Updates share accounting state based on validation result. Duplicate detection has two
+    ///   limits. It covers the current `prev_hash` and the
+    ///   [`PAST_PREV_HASHES`](crate::PAST_PREV_HASHES) most recently left, see
+    ///   [`ShareAccounting::set_prev_hash`], and within them the last
+    ///   [`MAX_SEEN_SHARES`](crate::client::MAX_SEEN_SHARES) validated shares (oldest evicted
+    ///   first). A share past either limit can be validated again; see [`ShareAccounting`] for
+    ///   why this replay window is accepted on clients.
     /// - Returns whether the share is valid or resulted in a block being found. A block may
     ///   still miss the job target (a legitimate state on networks whose target is easier
     ///   than the channel's share target). Credited work is a threshold the hash met, never
@@ -1338,6 +1328,144 @@ mod tests {
             ShareValidationError::DuplicateShare(_)
         ));
         assert_eq!(channel.get_share_accounting().get_blocks_found(), 1);
+    }
+
+    #[test]
+    fn test_repeated_prev_hash_keeps_seen_shares() {
+        let channel_id = 1;
+        let user_identity = "user_identity".to_string();
+        let extranonce_prefix = [
+            83, 116, 114, 97, 116, 117, 109, 32, 86, 50, 32, 83, 82, 73, 32, 80, 111, 111, 108, 0,
+            0, 0, 0, 0, 0, 0, 1,
+        ]
+        .to_vec();
+        // the fixture of test_share_validation_block_found: a channel target met by the pre-mined
+        // block hash (61e8fe82..)
+        let mut target_bytes = [0u8; 32];
+        target_bytes[31] = 0x70;
+        let target = Target::from_le_bytes(target_bytes);
+        let nominal_hashrate = 1.0;
+
+        let mut channel = StandardChannel::new(
+            channel_id,
+            user_identity,
+            ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
+            target,
+            nominal_hashrate,
+            None,
+        )
+        .unwrap();
+
+        let future_job = NewMiningJob {
+            channel_id,
+            job_id: 1,
+            merkle_root: [
+                189, 200, 25, 246, 119, 73, 34, 42, 209, 112, 237, 50, 169, 71, 163, 192, 24, 84,
+                56, 86, 147, 71, 243, 44, 18, 107, 167, 169, 169, 66, 186, 98,
+            ]
+            .into(),
+            version: 536870912,
+            ntime_start: Sv2Option::new(None),
+        };
+
+        channel.on_new_mining_job(future_job.clone()).unwrap();
+
+        // network target: 7fffff0000000000000000000000000000000000000000000000000000000000
+        let nbits = 545259519;
+        let prev_hash = [
+            200, 53, 253, 129, 214, 31, 43, 84, 179, 58, 58, 76, 128, 213, 24, 53, 38, 144, 205,
+            88, 172, 20, 251, 22, 217, 141, 21, 221, 21, 0, 0, 0,
+        ];
+        let ntime: u32 = 1745596930;
+        let set_new_prev_hash = SetNewPrevHashMp {
+            channel_id,
+            job_id: future_job.job_id,
+            prev_hash: prev_hash.into(),
+            nbits,
+            ntime_start: ntime,
+        };
+
+        channel.on_set_new_prev_hash(set_new_prev_hash).unwrap();
+
+        // the pre-mined proof, validated once
+        let res = channel.validate_share(SubmitSharesStandardOwned {
+            channel_id,
+            sequence_number: 0,
+            job_id: future_job.job_id,
+            nonce: 3,
+            ntime: 1745596932,
+            version: 536870912,
+        });
+        assert!(matches!(res, Ok(ShareValidationResult::BlockFound(_))));
+
+        // the channel leaves the tip and returns to it: the job of the returning tip commits to
+        // the same headers again, so the proof validated during the first visit stays a
+        // duplicate
+        for (job_id, prev_hash) in [(2, [7; 32]), (3, prev_hash)] {
+            channel
+                .on_new_mining_job(NewMiningJob {
+                    job_id,
+                    ..future_job.clone()
+                })
+                .unwrap();
+            channel
+                .on_set_new_prev_hash(SetNewPrevHashMp {
+                    channel_id,
+                    job_id,
+                    prev_hash: prev_hash.into(),
+                    nbits,
+                    ntime_start: ntime,
+                })
+                .unwrap();
+        }
+        let res = channel.validate_share(SubmitSharesStandardOwned {
+            channel_id,
+            sequence_number: 1,
+            job_id: 3,
+            nonce: 3,
+            ntime: 1745596932,
+            version: 536870912,
+        });
+        assert!(matches!(
+            res.unwrap_err(),
+            ShareValidationError::DuplicateShare(_)
+        ));
+        assert_eq!(channel.get_share_accounting().get_validated_shares(), 1);
+        assert_eq!(channel.get_share_accounting().get_blocks_found(), 1);
+
+        // only the PAST_PREV_HASHES most recently left tips are remembered: once the channel has
+        // been on one more than that since, the proof is validated again. these tips reach the
+        // channel the other way, through set_chain_tip
+        for i in 0..crate::PAST_PREV_HASHES as u8 + 1 {
+            channel.set_chain_tip(ChainTip::new([10 + i; 32].into(), nbits, ntime));
+        }
+        let returning_job_id = 4;
+        channel
+            .on_new_mining_job(NewMiningJob {
+                job_id: returning_job_id,
+                ..future_job.clone()
+            })
+            .unwrap();
+        channel
+            .on_set_new_prev_hash(SetNewPrevHashMp {
+                channel_id,
+                job_id: returning_job_id,
+                prev_hash: prev_hash.into(),
+                nbits,
+                ntime_start: ntime,
+            })
+            .unwrap();
+        let res = channel.validate_share(SubmitSharesStandardOwned {
+            channel_id,
+            sequence_number: 2,
+            job_id: returning_job_id,
+            nonce: 3,
+            ntime: 1745596932,
+            version: 536870912,
+        });
+        assert!(matches!(res, Ok(ShareValidationResult::BlockFound(_))));
+        assert_eq!(channel.get_share_accounting().get_validated_shares(), 2);
+        assert_eq!(channel.get_share_accounting().get_blocks_found(), 2);
     }
 
     #[test]
