@@ -152,6 +152,10 @@ impl core::fmt::Debug for NoiseEngine {
 
 impl NoiseEngine {
     /// Encrypts a message (`msg`) in place using the stored cipher.
+    ///
+    /// On error the contents of `msg` are unspecified and must not be sent, and the session must
+    /// be closed: the nonce of the failed attempt is spent, so the peer cannot decrypt anything
+    /// encrypted after it.
     pub fn encrypt<T: Buffer>(&mut self, msg: &mut T) -> Result<(), AeadError> {
         self.encryptor.encrypt(msg)
     }
@@ -187,6 +191,10 @@ impl core::fmt::Debug for NoiseEncryptor {
 
 impl NoiseEncryptor {
     /// Encrypts a message (`msg`) in place using the stored cipher.
+    ///
+    /// On error the contents of `msg` are unspecified and must not be sent, and the session must
+    /// be closed: the nonce of the failed attempt is spent, so the peer cannot decrypt anything
+    /// encrypted after it.
     pub fn encrypt<T: Buffer>(&mut self, msg: &mut T) -> Result<(), AeadError> {
         self.cipher.encrypt(msg)
     }
