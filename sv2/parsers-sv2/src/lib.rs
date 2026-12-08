@@ -1981,7 +1981,12 @@ impl<'a> TryFrom<(u16, u8, &'a mut [u8])> for Extensions<'a> {
                     }
                 }
             }
-            _ => Err(ParserError::UnexpectedMessage(msg_type)),
+            // Neither defines an extension message: 0 is the core protocol, and this extension
+            // only adds TLV fields to other messages.
+            0 | EXTENSION_TYPE_WORKER_HASHRATE_TRACKING => {
+                Err(ParserError::UnexpectedMessage(msg_type))
+            }
+            _ => Err(ParserError::UnknownExtension(extension_type)),
         }
     }
 }
