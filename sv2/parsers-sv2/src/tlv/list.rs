@@ -326,6 +326,22 @@ mod tests {
     }
 
     #[test]
+    fn test_tlv_list_reports_a_tlv_that_is_not_complete() {
+        let tlv1 = Tlv::new(0x0002, 0x01, b"worker1".to_vec()).unwrap();
+
+        let mut buffer = tlv1.encode().unwrap();
+        buffer.extend_from_slice(&[0x03, 0x00, 0x01]);
+        let list = TlvList::from_bytes(&buffer);
+
+        assert_eq!(list.find(0x0002, 0x01), Ok(Some(tlv1)));
+        assert_eq!(list.find(0x0003, 0x01), Err(TlvError::BufferTooShort(3, 5)));
+        assert_eq!(
+            list.for_extensions(&[0x0002]),
+            Err(TlvError::BufferTooShort(3, 5))
+        );
+    }
+
+    #[test]
     fn test_tlv_list_for_extensions_bounds_the_fields_of_an_extension() {
         let field = Tlv::new(0x0002, 0x01, vec![]).unwrap().encode().unwrap();
         let other = Tlv::new(0x0003, 0x01, vec![]).unwrap().encode().unwrap();
