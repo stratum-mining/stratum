@@ -7,14 +7,16 @@ use v1::{utils::HexU32Be, Submit};
 ///
 /// # Arguments
 /// * `request_id` - Unique identifier for the channel open request.
-/// * `user_identity` - String representing the client's user identity.
+/// * `user_identity` - String representing the client's user identity: at most 255 bytes, all of
+///   them printable ASCII characters (`0x20` to `0x7E`).
 /// * `nominal_hash_rate` - The client's nominal hashrate in H/s (as a float).
 /// * `max_target` - The maximum target (difficulty) for the channel.
 /// * `min_extranonce_size` - The minimum extranonce2 size required by the client.
 ///
 /// # Returns
 /// * `Ok(OpenExtendedMiningChannel)` if the message is constructed successfully.
-/// * `Err(())` if any input is invalid or conversion fails.
+/// * `Err(StratumTranslationError::InvalidUserIdentity)` if `user_identity` does not fit a
+///   `STR0_255`.
 pub fn build_sv2_open_extended_mining_channel(
     request_id: u32,
     user_identity: String,
@@ -183,13 +185,13 @@ mod tests {
     #[test]
     fn test_build_sv2_open_extended_mining_channel_invalid_user() {
         let max_target = Target::from_le_bytes([0xffu8; 32]);
-        // Create a user identity that's too long (> 255 chars)
-        let long_user = "x".repeat(300);
-        let res = build_sv2_open_extended_mining_channel(1, long_user, 1.0, max_target, 8);
-        assert!(res.is_err());
-
-        if let Err(e) = res {
-            assert!(matches!(e, StratumTranslationError::InvalidUserIdentity(_)));
+        // A user identity that is too long (> 255 bytes), or that is not printable ASCII
+        for invalid_user in ["x".repeat(300), "wörker".to_string(), "w\t".to_string()] {
+            let res = build_sv2_open_extended_mining_channel(1, invalid_user, 1.0, max_target, 8);
+            assert!(matches!(
+                res,
+                Err(StratumTranslationError::InvalidUserIdentity(_))
+            ));
         }
     }
 }

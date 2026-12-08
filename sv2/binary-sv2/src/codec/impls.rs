@@ -144,6 +144,7 @@ impl_get_marker!(
     (B0255<'_>, B0255),
     (B064K<'_>, B064K),
     (B016M<'_>, B016M),
+    (Str0255<'_>, B0255),
     (U256Owned, U256Owned),
     (MacOwned, MacOwned),
     (SignatureOwned, SignatureOwned),
@@ -151,6 +152,7 @@ impl_get_marker!(
     (B0255Owned, B0255Owned),
     (B064KOwned, B064KOwned),
     (B016MOwned, B016MOwned),
+    (Str0255Owned, B0255Owned),
 );
 
 impl_decodable!(
@@ -168,6 +170,7 @@ impl_decodable!(
     (B0255<'a>, B0255),
     (B064K<'a>, B064K),
     (B016M<'a>, B016M),
+    (Str0255<'a>, B0255),
     (U256Owned, U256Owned),
     (MacOwned, MacOwned),
     (SignatureOwned, SignatureOwned),
@@ -175,6 +178,7 @@ impl_decodable!(
     (B0255Owned, B0255Owned),
     (B064KOwned, B064KOwned),
     (B016MOwned, B016MOwned),
+    (Str0255Owned, B0255Owned),
 );
 
 impl_try_from_decodable_primitive!(
@@ -209,6 +213,7 @@ impl_try_from_decodable_field!(
     B0255<'a>,
     B064K<'a>,
     B016M<'a>,
+    Str0255<'a>,
     U256Owned,
     MacOwned,
     SignatureOwned,
@@ -216,6 +221,7 @@ impl_try_from_decodable_field!(
     B0255Owned,
     B064KOwned,
     B016MOwned,
+    Str0255Owned,
 );
 
 impl_try_from_decodable_primitive_owned!(
@@ -267,6 +273,7 @@ impl_field_marker_from_owned!(
     (B0255Owned, B0255Owned),
     (B064KOwned, B064KOwned),
     (B016MOwned, B016MOwned),
+    (Str0255Owned, B0255Owned),
 );
 
 impl_field_marker_from_borrowed!(
@@ -277,4 +284,5 @@ impl_field_marker_from_borrowed!(
     (Inner<'a, false, 1, 1, 255>, B0255),
     (Inner<'a, false, 1, 2, { 2_usize.pow(16) - 1 }>, B064K),
     (Inner<'a, false, 1, 3, { 2_usize.pow(24) - 1 }>, B016M),
+    (Str0255<'a>, B0255),
 );

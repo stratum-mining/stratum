@@ -36,7 +36,7 @@ fn main() {
         match UserIdentity::new(worker_name) {
             Ok(user_id) => {
                 println!("   Created: {}", user_id);
-                println!("     - Name: {}", user_id.as_str().unwrap());
+                println!("     - Name: {}", user_id.as_str());
                 println!("     - Length: {} bytes", user_id.len());
                 println!("     - Raw bytes: {:?}\n", user_id.as_bytes());
             }
@@ -88,7 +88,7 @@ fn main() {
     let identity = UserIdentity::from_bytes(raw_bytes).unwrap();
     println!("   From bytes: {:?}", raw_bytes);
     println!("   Result: {}", identity);
-    println!("   As string: {}\n", identity.as_str().unwrap());
+    println!("   As string: {}\n", identity.as_str());
 
     // Step 6: Display method
     println!("6. Display Format:\n");
@@ -97,16 +97,14 @@ fn main() {
     println!("   Display: {}", identity);
     println!("   Debug: {:?}\n", identity);
 
-    // Step 7: Invalid UTF-8 handling
-    println!("7. Invalid UTF-8 Handling:\n");
+    // Step 7: Only printable ASCII is accepted
+    println!("7. Non-Printable-ASCII Handling:\n");
 
-    let invalid_utf8_bytes = vec![0xFF, 0xFE, 0xFD];
-    let invalid_identity = UserIdentity::from_bytes(&invalid_utf8_bytes).unwrap();
-    println!("   Bytes: {:?}", invalid_utf8_bytes);
-    println!("   as_str(): {:?}", invalid_identity.as_str());
+    let invalid_bytes = vec![0xFF, 0xFE, 0xFD];
+    println!("   Bytes: {:?}", invalid_bytes);
     println!(
-        "   as_string_or_hex(): {}\n",
-        invalid_identity.as_string_or_hex()
+        "   from_bytes(): {:?}\n",
+        UserIdentity::from_bytes(&invalid_bytes)
     );
 
     // Step 8: Usage context

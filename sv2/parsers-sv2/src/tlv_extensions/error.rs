@@ -1,4 +1,3 @@
-use alloc::string::String;
 use core::fmt;
 
 /// Errors that can occur when working with TLV extension fields.
@@ -46,8 +45,8 @@ pub enum UserIdentityError {
     /// Contains the actual field_type found.
     InvalidFieldType(u8),
 
-    /// Invalid UTF-8 in UserIdentity.
-    InvalidUtf8(String),
+    /// UserIdentity holds a byte that is not a printable ASCII character (`0x20` to `0x7E`).
+    NonPrintableAscii,
 }
 
 impl fmt::Display for UserIdentityError {
@@ -68,7 +67,9 @@ impl fmt::Display for UserIdentityError {
                 "Invalid field type 0x{:02x}, expected 0x01 (UserIdentity)",
                 field_type
             ),
-            UserIdentityError::InvalidUtf8(msg) => write!(f, "Invalid UTF-8: {}", msg),
+            UserIdentityError::NonPrintableAscii => {
+                write!(f, "UserIdentity holds a byte that is not printable ASCII")
+            }
         }
     }
 }

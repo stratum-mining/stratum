@@ -9,8 +9,8 @@
 // # Features
 // - **Fixed-size Aliases**: Types like [`U256`], [`Mac`], [`PubKey`], and [`Signature`] represent
 //   specific byte sizes, often used in cryptographic contexts or protocol identifiers.
-// - **Variable-size Aliases**: Types like [`B032`], [`B0255`], [`Str0255`], [`B064K`], and
-//   [`B016M`] handle data with bounded sizes, providing flexibility for dynamic data.
+// - **Variable-size Aliases**: Types like [`B032`], [`B0255`], [`B064K`], and [`B016M`] handle
+//   data with bounded sizes, providing flexibility for dynamic data.
 // - **Traits and Conversions**: Implements traits like `From`, `TryFrom`, and `Clone` for
 //   seamless transformations between owned and reference-based values.
 
@@ -19,19 +19,22 @@
 // - **[`Mac`]**: 16-byte message authentication code.
 // - **[`PubKey`]**: 32-byte Secp256k1 public key x-coordinate.
 // - **[`Signature`]**: 64-byte cryptographic signature.
-// - **[`B032`], [`B0255`], [`Str0255`]**: Variable-size representations for optional fields or
-//   protocol data.
+// - **[`B032`], [`B0255`]**: Variable-size representations for optional fields or protocol data.
+//
+// [`Str0255`] is laid out like [`B0255`] but is a separate type, restricted to printable ASCII.
 
 use alloc::{borrow::ToOwned, fmt, string::String};
 use core::fmt::Write as _;
 
 pub(crate) mod inner;
 mod seq_inner;
+mod str0255;
 
 use inner::HexPrefix;
 pub use inner::ERROR_SAMPLE_LEN;
 pub(crate) use inner::{Inner, InnerOwned};
 pub use seq_inner::{Seq0255, Seq0255Owned, Seq064K, Seq064KOwned, Sv2Option, Sv2OptionOwned};
+pub use str0255::{Str0255, Str0255Owned};
 
 /// Type alias for a 32-byte slice or owned data (commonly used for cryptographic
 /// hashes or IDs) represented using the `Inner` type with fixed-size configuration.
@@ -59,10 +62,6 @@ pub type B032Owned = InnerOwned<false, 1, 1, 32>;
 /// represented using the `Inner` type with a 1-byte header.
 pub type B0255<'a> = Inner<'a, false, 1, 1, 255>;
 pub type B0255Owned = InnerOwned<false, 1, 1, 255>;
-/// Type alias for a variable-sized string with a maximum size of 255 bytes,
-/// represented using the `Inner` type with a 1-byte header.
-pub type Str0255<'a> = Inner<'a, false, 1, 1, 255>;
-pub type Str0255Owned = InnerOwned<false, 1, 1, 255>;
 /// Type alias for a variable-sized byte array with a maximum size of 64 KB,
 /// represented using the `Inner` type with a 2-byte header.
 pub type B064K<'a> = Inner<'a, false, 1, 2, { u16::MAX as usize }>;
@@ -109,26 +108,6 @@ impl B0255<'_> {
 impl B0255Owned {
     pub fn as_hex(&self) -> String {
         format!("B0255({})", HexPrefix(self.as_bytes()))
-    }
-}
-
-impl Str0255<'_> {
-    /// Returns the value as a UTF-8 string if possible, otherwise as a hex string prefixed with 0x.
-    pub fn as_utf8_or_hex(&self) -> String {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => format!("0x{}", bytes_to_hex(self.as_bytes())),
-        }
-    }
-}
-
-impl Str0255Owned {
-    /// Returns the value as a UTF-8 string if possible, otherwise as a hex string prefixed with 0x.
-    pub fn as_utf8_or_hex(&self) -> String {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => format!("0x{}", bytes_to_hex(self.as_bytes())),
-        }
     }
 }
 
@@ -431,50 +410,6 @@ impl fmt::Display for B032Owned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let item = bytes_to_hex(self.as_bytes());
         write!(f, "B032({item})")
-    }
-}
-
-use core::convert::{TryFrom, TryInto};
-
-// Attempts to convert a `String` into an owned `Str0255`.
-impl TryFrom<String> for Str0255Owned {
-    type Error = crate::Error;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.into_bytes().try_into()
-    }
-}
-
-// Attempts to convert a string slice into an owned `Str0255`.
-impl TryFrom<&str> for Str0255Owned {
-    type Error = crate::Error;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        value.as_bytes().try_into()
-    }
-}
-
-impl<'a> TryFrom<&'a str> for Str0255<'a> {
-    type Error = crate::Error;
-
-    fn try_from(value: &'a str) -> Result<Self, Self::Error> {
-        value.as_bytes().try_into()
-    }
-}
-
-impl<'a> TryFrom<&'a String> for Str0255<'a> {
-    type Error = crate::Error;
-
-    fn try_from(value: &'a String) -> Result<Self, Self::Error> {
-        value.as_str().try_into()
-    }
-}
-
-impl<'a> TryFrom<&'a mut String> for Str0255<'a> {
-    type Error = crate::Error;
-
-    fn try_from(value: &'a mut String) -> Result<Self, Self::Error> {
-        value.as_str().try_into()
     }
 }
 

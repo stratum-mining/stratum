@@ -38,6 +38,9 @@ this crate.
 Serialization rejects NaN, ±Infinity, and negative values (including `-0.0`) with
 `Error::InvalidF32`.
 
+`STR0_255` only holds printable ASCII characters (`0x20` to `0x7E`). Building or decoding a
+`Str0255` from any other byte fails with `Error::InvalidStr0255`.
+
 
 ## Features
 

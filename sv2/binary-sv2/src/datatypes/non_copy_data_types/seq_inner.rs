@@ -596,6 +596,7 @@ impl_into_encodable_field_for_borrowed_seq!(B032<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B0255<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B064K<'a>);
 impl_into_encodable_field_for_borrowed_seq!(B016M<'a>);
+impl_into_encodable_field_for_borrowed_seq!(Str0255<'a>);
 
 impl_into_encodable_field_for_owned_seq!(bool);
 impl_into_encodable_field_for_owned_seq!(u8);
@@ -610,6 +611,7 @@ impl_into_encodable_field_for_owned_seq!(B032Owned);
 impl_into_encodable_field_for_owned_seq!(B0255Owned);
 impl_into_encodable_field_for_owned_seq!(B064KOwned);
 impl_into_encodable_field_for_owned_seq!(B016MOwned);
+impl_into_encodable_field_for_owned_seq!(Str0255Owned);
 
 impl<T> TryFrom<Vec<T>> for Seq0255<'_, T> {
     type Error = Error;
