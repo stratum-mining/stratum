@@ -2931,6 +2931,16 @@ mod test {
         assert_eq!(tlvs, None);
     }
 
+    #[test]
+    fn partial_tlv_header_rejects_the_frame() {
+        let (header, mut payload) = frame_with_tlv_suffix(&[0x02, 0x00, 0x01]);
+
+        assert!(matches!(
+            parse_message_frame_with_tlvs(header, &mut payload, &[0x0002]),
+            Err(ParserError::TlvError(TlvError::BufferTooShort(3, 5)))
+        ));
+    }
+
     fn message_serialization_check(message: AnyMessage<'_>, expected_result: &[u8]) {
         let frame = StdFrame::try_from(message).unwrap();
         let encoded_frame_length = frame.encoded_length();
