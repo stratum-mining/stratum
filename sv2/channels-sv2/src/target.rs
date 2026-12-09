@@ -180,7 +180,8 @@ pub enum InputError {
 /// - [`InputError::ArithmeticOverflow`] if `target` is zero (the numerator `2^256` is not
 ///   representable), or if the denominator overflows, which includes `target + 1` for a `target` of
 ///   `2^256 - 1`. Both are checked before the denominator is, so with such a `target` this is the
-///   error returned even when the denominator would round down to zero.
+///   error returned even when the denominator would round down to zero. Also returned if the
+///   resulting hashrate does not fit in a `u128`.
 pub fn hash_rate_from_target(target: U256Owned, share_per_min: f64) -> Result<f64, InputError> {
     // checks that we are not dividing by zero
     if share_per_min == 0.0 {
@@ -221,8 +222,8 @@ pub fn hash_rate_from_target(target: U256Owned, share_per_min: f64) -> Result<f6
         .ok_or(InputError::ArithmeticOverflow)?;
     let result = numerator
         .checked_div(denominator)
-        .ok_or(InputError::DivisionByZero)?
-        .low_u128();
+        .ok_or(InputError::DivisionByZero)?;
+    let result = u128::try_from(result).map_err(|_| InputError::ArithmeticOverflow)?;
     // we multiply back by 100 so that it cancels with the same factor at the denominator
     Ok(result as f64)
 }
@@ -249,6 +250,24 @@ mod tests {
             hash_rate_from_target(large.into(), 6001.0),
             Err(InputError::DivisionByZero)
         ));
+    }
+
+    #[test]
+    fn hashrate_above_u128_is_rejected_not_truncated() {
+        // (2^256 - 1) / 1 does not fit in a u128
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert!(matches!(
+            hash_rate_from_target(one.into(), 120.0),
+            Err(InputError::ArithmeticOverflow)
+        ));
+        // (2^256 - (2^128 - 1)) / (2^128 * 10) = u128::MAX / 10
+        let mut u128_max = [0u8; 32];
+        u128_max[..16].copy_from_slice(&[0xff; 16]);
+        assert_eq!(
+            hash_rate_from_target(u128_max.into(), 6.0).unwrap(),
+            (u128::MAX / 10) as f64
+        );
     }
 
     #[test]
