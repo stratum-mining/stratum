@@ -281,8 +281,9 @@ impl Responder {
 
         // 4.5.2.1 Responder
         let mut out = [0; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE];
+        let mut e_private_key = self.e.secret_key();
         let elligatorswitf_ours_ephemeral =
-            ElligatorSwift::from_seckey(&Secp256k1::new(), self.e.secret_key(), None);
+            ElligatorSwift::from_seckey(&Secp256k1::new(), e_private_key, None);
         let elligatorswift_ours_ephemeral_serialized = elligatorswitf_ours_ephemeral.to_array();
         out[..ELLSWIFT_ENCODING_SIZE]
             .copy_from_slice(&elligatorswift_ours_ephemeral_serialized[..ELLSWIFT_ENCODING_SIZE]);
@@ -294,7 +295,6 @@ impl Responder {
         self.mix_hash(&elligatorswift_ours_ephemeral_serialized);
 
         // 4. calls `MixKey(ECDH(e.private_key, re.public_key))`
-        let e_private_key = self.e.secret_key();
         let elligatorswift_theirs_ephemeral =
             ElligatorSwift::from_array(elligatorswift_theirs_ephemeral_serialized);
         let mut ecdh_ephemeral = ElligatorSwift::shared_secret(
@@ -305,6 +305,7 @@ impl Responder {
             None,
         )
         .to_secret_bytes();
+        e_private_key.non_secure_erase();
         self.mix_key(&ecdh_ephemeral);
         ecdh_ephemeral.zeroize();
 
@@ -322,7 +323,7 @@ impl Responder {
         // note: 64+16+64 = 144
 
         // 6. calls `MixKey(ECDH(s.private_key, re.public_key))`
-        let s_private_key = self.s.secret_key();
+        let mut s_private_key = self.s.secret_key();
         let mut ecdh_static = ElligatorSwift::shared_secret(
             elligatorswift_theirs_ephemeral,
             elligatorswift_ours_static,
@@ -331,6 +332,7 @@ impl Responder {
             None,
         )
         .to_secret_bytes();
+        s_private_key.non_secure_erase();
         self.mix_key(&ecdh_static[..]);
         ecdh_static.zeroize();
 

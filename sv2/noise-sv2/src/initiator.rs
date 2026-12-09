@@ -292,7 +292,7 @@ impl Initiator {
 
         // 3. calls `MixHash(re.public_key)`
         // 4. calls `MixKey(ECDH(e.private_key, re.public_key))`
-        let e_private_key = self.e.secret_key();
+        let mut e_private_key = self.e.secret_key();
         // The same encoding `step_0` sent: it is a function of the secret key alone.
         let elligatorswift_ours_ephemeral =
             ElligatorSwift::from_seckey(&Secp256k1::new(), e_private_key, None);
@@ -306,6 +306,7 @@ impl Initiator {
             None,
         )
         .to_secret_bytes();
+        e_private_key.non_secure_erase();
         self.mix_key(&ecdh_ephemeral);
         ecdh_ephemeral.zeroize();
 
@@ -323,6 +324,7 @@ impl Initiator {
             .expect("slice with incorrect length");
         let elligatorswift_theirs_static =
             ElligatorSwift::from_array(elligatorswift_theirs_static_serialized);
+        let mut e_private_key = self.e.secret_key();
         let mut ecdh_static: [u8; 32] = ElligatorSwift::shared_secret(
             elligatorswift_ours_ephemeral,
             elligatorswift_theirs_static,
@@ -331,6 +333,7 @@ impl Initiator {
             None,
         )
         .to_secret_bytes();
+        e_private_key.non_secure_erase();
         self.mix_key(&ecdh_static);
         ecdh_static.zeroize();
 
