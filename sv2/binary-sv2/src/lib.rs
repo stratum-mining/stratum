@@ -238,9 +238,6 @@ pub enum Error {
     /// Raised when no valid decodable field is provided during decoding.
     NoDecodableFieldPassed,
 
-    /// Error for protocol-specific invalid values.
-    ValueIsNotAValidProtocol(u8),
-
     /// Indicates a protocol constraint violation where `Sv2Option` unexpectedly contains multiple
     /// elements.
     Sv2OptionHaveMoreThenOneElement(u8),
@@ -281,10 +278,6 @@ impl core::fmt::Debug for Error {
                 .finish(),
             Error::SeqExceedsMaxSize => f.write_str("SeqExceedsMaxSize"),
             Error::NoDecodableFieldPassed => f.write_str("NoDecodableFieldPassed"),
-            Error::ValueIsNotAValidProtocol(value) => f
-                .debug_tuple("ValueIsNotAValidProtocol")
-                .field(value)
-                .finish(),
             Error::Sv2OptionHaveMoreThenOneElement(value) => f
                 .debug_tuple("Sv2OptionHaveMoreThenOneElement")
                 .field(value)

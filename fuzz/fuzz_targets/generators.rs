@@ -212,8 +212,7 @@ pub fn gen_sv2_option(
 /// Generates a wire-valid `SetupConnection` message.
 pub fn gen_setup_connection(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(128);
-    // `protocol` is a wire-level enum: the decoder only accepts 0, 1, or 2.
-    buf.push(u.int_in_range(0u8..=2)?); // protocol
+    buf.push(u.arbitrary::<u8>()?); // protocol
 
     // Versions are intentionally arbitrary: the parser accepts any u16, which
     // exercises deserialization of non-spec-compliant values.
