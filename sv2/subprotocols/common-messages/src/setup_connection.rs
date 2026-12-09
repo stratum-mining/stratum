@@ -8,7 +8,7 @@ use binary_sv2::{
     decodable::{DecodableField, FieldMarker},
     Deserialize, GetSize, Serialize, Str0255,
 };
-use core::convert::{TryFrom, TryInto};
+use core::convert::TryInto;
 
 /// Used by downstream to initiate a Stratum V2 connection with an upstream role.
 ///
@@ -58,7 +58,7 @@ impl fmt::Display for SetupConnection<'_> {
         write!(
             f,
             "SetupConnection(protocol: {}, min_version: {}, max_version: {}, flags: 0x{:08x}, endpoint_host: {}, endpoint_port: {}, vendor: {}, hardware_version: {}, firmware: {}, device_id: {})",
-            self.protocol as u8,
+            u8::from(self.protocol),
             self.min_version,
             self.max_version,
             self.flags,
@@ -77,7 +77,7 @@ impl fmt::Display for SetupConnectionOwned {
         write!(
             f,
             "SetupConnection(protocol: {}, min_version: {}, max_version: {}, flags: 0x{:08x}, endpoint_host: {}, endpoint_port: {}, vendor: {}, hardware_version: {}, firmware: {}, device_id: {})",
-            self.protocol as u8,
+            u8::from(self.protocol),
             self.min_version,
             self.max_version,
             self.flags,
@@ -104,7 +104,9 @@ impl SetupConnection<'_> {
         self.flags |= 0b_0000_0000_0000_0000_0000_0000_0000_0001;
     }
 
-    /// Check if passed flags support self flag
+    /// Check if passed flags support self flag.
+    ///
+    /// Always `false` for a protocol that defines no flags, and for [`Protocol::Unknown`].
     pub fn check_flags(protocol: Protocol, available_flags: u32, required_flags: u32) -> bool {
         match protocol {
             // [0] [0] -> true
@@ -168,8 +170,9 @@ impl SetupConnection<'_> {
                     (false, false) => true,
                 }
             }
-            Protocol::TemplateDistributionProtocol => {
-                // These protocols do not define flags for setting up a connection.
+            Protocol::TemplateDistributionProtocol | Protocol::Unknown(_) => {
+                // Template Distribution defines no flags, and the flags of an unknown protocol
+                // cannot be interpreted.
                 false
             }
         }
@@ -207,6 +210,8 @@ impl SetupConnectionOwned {
     }
 
     /// Check if passed flags support self flag.
+    ///
+    /// Always `false` for a protocol that defines no flags, and for [`Protocol::Unknown`].
     pub fn check_flags(protocol: Protocol, available_flags: u32, required_flags: u32) -> bool {
         SetupConnection::check_flags(protocol, available_flags, required_flags)
     }
@@ -354,22 +359,54 @@ impl fmt::Display for SetupConnectionErrorOwned {
 }
 
 /// This enum has a list of the different Stratum V2 subprotocols.
+///
+/// Every `u8` converts to a `Protocol`: a value with no subprotocol assigned becomes
+/// [`Protocol::Unknown`]. To tell whether a value is assigned, match on that variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-#[allow(clippy::enum_variant_names)]
 pub enum Protocol {
     /// Mining protocol.
-    MiningProtocol = SV2_MINING_PROTOCOL_DISCRIMINANT,
+    MiningProtocol,
     /// Job declaration protocol.
-    JobDeclarationProtocol = SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT,
+    JobDeclarationProtocol,
     /// Template distribution protocol.
-    TemplateDistributionProtocol = SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT,
+    TemplateDistributionProtocol,
+    /// A value this crate assigns no subprotocol to, kept as received.
+    ///
+    /// Decoding and [`From<u8>`] never put the value of one of the other variants here. Build
+    /// it with [`Protocol::from`]: `Unknown(0)` built by hand is not equal to
+    /// [`Protocol::MiningProtocol`], yet encodes to the same byte.
+    Unknown(u8),
+}
+
+impl From<u8> for Protocol {
+    fn from(value: u8) -> Self {
+        match value {
+            SV2_MINING_PROTOCOL_DISCRIMINANT => Protocol::MiningProtocol,
+            SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT => Protocol::JobDeclarationProtocol,
+            SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT => {
+                Protocol::TemplateDistributionProtocol
+            }
+            value => Protocol::Unknown(value),
+        }
+    }
+}
+
+impl From<Protocol> for u8 {
+    fn from(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::MiningProtocol => SV2_MINING_PROTOCOL_DISCRIMINANT,
+            Protocol::JobDeclarationProtocol => SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT,
+            Protocol::TemplateDistributionProtocol => {
+                SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT
+            }
+            Protocol::Unknown(value) => value,
+        }
+    }
 }
 
 impl From<Protocol> for binary_sv2::encodable::EncodableField<'_> {
     fn from(v: Protocol) -> Self {
-        let val = v as u8;
-        val.into()
+        u8::from(v).into()
     }
 }
 
@@ -385,23 +422,7 @@ impl<'decoder> binary_sv2::Decodable<'decoder> for Protocol {
     ) -> core::result::Result<Self, binary_sv2::Error> {
         let val = v.pop().ok_or(binary_sv2::Error::NoDecodableFieldPassed)?;
         let val: u8 = val.try_into()?;
-        val.try_into()
-            .map_err(|_| binary_sv2::Error::ValueIsNotAValidProtocol(val))
-    }
-}
-
-impl TryFrom<u8> for Protocol {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            SV2_MINING_PROTOCOL_DISCRIMINANT => Ok(Protocol::MiningProtocol),
-            SV2_JOB_DECLARATION_PROTOCOL_DISCRIMINANT => Ok(Protocol::JobDeclarationProtocol),
-            SV2_TEMPLATE_DISTRIBUTION_PROTOCOL_DISCRIMINANT => {
-                Ok(Protocol::TemplateDistributionProtocol)
-            }
-            _ => Err(()),
-        }
+        Ok(val.into())
     }
 }
 
@@ -429,6 +450,40 @@ mod test {
             Err(e) => panic!("Expected ReadError(0, 1), got {:?}", e),
             Ok(_) => panic!("Expected error, got Ok"),
         }
+    }
+
+    #[test]
+    fn test_protocol_u8_round_trip() {
+        assert_eq!(Protocol::from(0), Protocol::MiningProtocol);
+        assert_eq!(Protocol::from(1), Protocol::JobDeclarationProtocol);
+        assert_eq!(Protocol::from(2), Protocol::TemplateDistributionProtocol);
+        for value in 3..=u8::MAX {
+            assert_eq!(Protocol::from(value), Protocol::Unknown(value));
+        }
+        for value in 0..=u8::MAX {
+            assert_eq!(u8::from(Protocol::from(value)), value);
+        }
+    }
+
+    #[test]
+    fn test_unknown_protocol_decodes_and_encodes_back() {
+        let mut bytes = vec![3, 2, 0, 2, 0, 1, 0, 0, 0];
+        bytes.extend([4, b'p', b'o', b'o', b'l']);
+        bytes.extend(3333u16.to_le_bytes());
+        bytes.extend([1, b'v', 1, b'h', 1, b'f', 0]);
+        let expected = bytes.clone();
+
+        let msg = SetupConnection::from_bytes(&mut bytes).unwrap();
+        assert_eq!(msg.protocol, Protocol::Unknown(3));
+        assert_eq!((msg.min_version, msg.max_version, msg.flags), (2, 2, 1));
+        assert_eq!(msg.endpoint_port, 3333);
+
+        assert_eq!(binary_sv2::to_bytes(msg).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_check_flags_unknown_protocol() {
+        assert!(!SetupConnection::check_flags(Protocol::Unknown(3), 0, 0));
     }
 
     #[test]
