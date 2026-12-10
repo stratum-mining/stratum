@@ -110,9 +110,9 @@ impl SetupConnection<'_> {
     pub fn check_flags(protocol: Protocol, available_flags: u32, required_flags: u32) -> bool {
         match protocol {
             // [0] [0] -> true
-            // [0] [1] -> false
+            // [0] [1] -> true
             // [1] [1] -> true
-            // [0] [1] -> false
+            // [1] [0] -> false
             Protocol::MiningProtocol => {
                 // Evaluates protocol requirements based on flag bits.
                 //
