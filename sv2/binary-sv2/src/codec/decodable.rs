@@ -204,6 +204,23 @@ impl SizeHint for FieldMarker {
     }
 }
 
+/// Drops nested structs iteratively, so structural depth cannot exhaust the stack.
+///
+/// Note that this makes [`FieldMarker`] impossible to destructure by move: consumers have to
+/// match its variants by reference.
+impl Drop for FieldMarker {
+    fn drop(&mut self) {
+        if let Self::Struct(ps) = self {
+            let mut pending = core::mem::take(ps);
+            while let Some(mut field) = pending.pop() {
+                if let Self::Struct(inner) = &mut field {
+                    pending.append(inner);
+                }
+            }
+        }
+    }
+}
+
 impl SizeHint for Vec<FieldMarker> {
     // The structure must be initialized before its aggregate size can be calculated.
     fn size_hint(_data: &[u8], _offset: usize) -> Result<usize, Error> {
