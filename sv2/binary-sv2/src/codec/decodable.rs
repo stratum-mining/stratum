@@ -89,7 +89,6 @@ pub enum PrimitiveMarker {
 ///
 /// A marker nested more than 32 [`FieldMarker::Struct`] levels deep is rejected with
 /// [`Error::NestingExceedsMaxDepth`] when sized or decoded.
-#[derive(Clone)]
 pub enum FieldMarker {
     /// A primitive data type.
     Primitive(PrimitiveMarker),
