@@ -173,10 +173,15 @@ pub enum InputError {
 /// - `s`: Shares per minute.
 ///
 /// ## Errors
-/// - [`InputError::DivisionByZero`] if `share_per_min` is zero.
+/// - [`InputError::DivisionByZero`] if `share_per_min` is zero, or if it is so high that the
+///   denominator rounds down to zero: always when `share_per_min > 6000`, and for small targets
+///   already when `share_per_min > 60 * (target + 1)`.
 /// - [`InputError::NegativeInput`] if `share_per_min` is negative.
 /// - [`InputError::ArithmeticOverflow`] if `target` is zero (the numerator `2^256` is not
-///   representable), or if the denominator overflows.
+///   representable), or if the denominator overflows, which includes `target + 1` for a `target` of
+///   `2^256 - 1`. Both are checked before the denominator is, so with such a `target` this is the
+///   error returned even when the denominator would round down to zero. Also returned if the
+///   resulting hashrate does not fit in a `u128`.
 pub fn hash_rate_from_target(target: U256Owned, share_per_min: f64) -> Result<f64, InputError> {
     // checks that we are not dividing by zero
     if share_per_min == 0.0 {
@@ -203,12 +208,10 @@ pub fn hash_rate_from_target(target: U256Owned, share_per_min: f64) -> Result<f6
     // now we calculate the denominator s(t+1)
     // *100 here to move the fractional bit up so we can make this an int later
     let shares_occurrency_frequence = 60_f64 / (share_per_min) * 100.0;
-    // note that t+1 cannot be zero because t unsigned. Therefore the denominator is zero if and
-    // only if s is zero.
+    // note that t+1 cannot be zero because t unsigned. The denominator can still round down to
+    // zero, either here (s above 6000) or in the integer division by 100 below. Both cases are
+    // rejected by the checked division of the numerator.
     let shares_occurrency_frequence = shares_occurrency_frequence as u128;
-    if shares_occurrency_frequence == 0_u128 {
-        return Err(InputError::DivisionByZero);
-    }
     let shares_occurrency_frequence = from_u128_to_u256(shares_occurrency_frequence);
     let target_plus_one = U256Primitive::from_big_endian(target_arr.as_ref())
         .checked_add(U256Primitive::one())
@@ -217,7 +220,10 @@ pub fn hash_rate_from_target(target: U256Owned, share_per_min: f64) -> Result<f6
         .checked_mul(shares_occurrency_frequence)
         .and_then(|e| e.checked_div(U256Primitive::from(100)))
         .ok_or(InputError::ArithmeticOverflow)?;
-    let result = numerator.div(denominator).low_u128();
+    let result = numerator
+        .checked_div(denominator)
+        .ok_or(InputError::DivisionByZero)?;
+    let result = u128::try_from(result).map_err(|_| InputError::ArithmeticOverflow)?;
     // we multiply back by 100 so that it cancels with the same factor at the denominator
     Ok(result as f64)
 }
@@ -227,6 +233,42 @@ mod tests {
     use super::{
         hash_rate_from_target, hash_rate_to_target, HashRateToTargetError, InputError, U256Owned,
     };
+
+    #[test]
+    fn denominator_rounding_to_zero_is_rejected_not_panic() {
+        // (t + 1) * (6000 / s) / 100 = 2 * 30 / 100 = 0
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert!(matches!(
+            hash_rate_from_target(one.into(), 200.0),
+            Err(InputError::DivisionByZero)
+        ));
+        // 6000 / s = 0: the denominator is zero even for a large target
+        let mut large = [0u8; 32];
+        large[16] = 1;
+        assert!(matches!(
+            hash_rate_from_target(large.into(), 6001.0),
+            Err(InputError::DivisionByZero)
+        ));
+    }
+
+    #[test]
+    fn hashrate_above_u128_is_rejected_not_truncated() {
+        // (2^256 - 1) / 1 does not fit in a u128
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert!(matches!(
+            hash_rate_from_target(one.into(), 120.0),
+            Err(InputError::ArithmeticOverflow)
+        ));
+        // (2^256 - (2^128 - 1)) / (2^128 * 10) = u128::MAX / 10
+        let mut u128_max = [0u8; 32];
+        u128_max[..16].copy_from_slice(&[0xff; 16]);
+        assert_eq!(
+            hash_rate_from_target(u128_max.into(), 6.0).unwrap(),
+            (u128::MAX / 10) as f64
+        );
+    }
 
     #[test]
     fn zero_target_is_rejected_not_panic() {
