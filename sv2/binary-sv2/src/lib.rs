@@ -241,6 +241,10 @@ pub enum Error {
     /// Indicates a protocol constraint violation where `Sv2Option` unexpectedly contains multiple
     /// elements.
     Sv2OptionHaveMoreThenOneElement(u8),
+
+    /// Raised when a [`decodable::FieldMarker`] nests more struct levels than the decoder
+    /// supports.
+    NestingExceedsMaxDepth,
 }
 
 impl core::fmt::Debug for Error {
@@ -282,6 +286,7 @@ impl core::fmt::Debug for Error {
                 .debug_tuple("Sv2OptionHaveMoreThenOneElement")
                 .field(value)
                 .finish(),
+            Error::NestingExceedsMaxDepth => f.write_str("NestingExceedsMaxDepth"),
         }
     }
 }
