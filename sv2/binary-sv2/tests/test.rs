@@ -879,6 +879,61 @@ mod test_deep_encodable_field {
     }
 }
 
+mod test_deep_field_marker {
+    use super::*;
+    use binary_sv2::decodable::{DecodableField, FieldMarker};
+
+    fn nested(depth: usize) -> FieldMarker {
+        let mut marker = u8::get_marker();
+        for _ in 0..depth {
+            marker = FieldMarker::Struct(vec![marker]);
+        }
+        marker
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Nested<const DEPTH: usize>(u8);
+
+    impl<'a, const DEPTH: usize> Decodable<'a> for Nested<DEPTH> {
+        fn get_structure(_: &[u8]) -> Result<Vec<FieldMarker>, Error> {
+            Ok(vec![nested(DEPTH)])
+        }
+
+        fn from_decoded_fields(mut data: Vec<DecodableField<'a>>) -> Result<Self, Error> {
+            let mut field = data.pop().ok_or(Error::NoDecodableFieldPassed)?;
+            while let DecodableField::Struct(mut inner) = field {
+                field = inner.pop().ok_or(Error::NoDecodableFieldPassed)?;
+            }
+            u8::from_decoded_fields(vec![field]).map(Self)
+        }
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_decodes() {
+        assert_eq!(Nested::<32>::from_bytes(&mut [0x5a]), Ok(Nested(0x5a)));
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_an_error() {
+        assert_eq!(
+            Nested::<33>::from_bytes(&mut [0x5a]),
+            Err(Error::NestingExceedsMaxDepth)
+        );
+        assert_eq!(
+            nested(33).size_hint_(&[0x5a], 0),
+            Err(Error::NestingExceedsMaxDepth)
+        );
+    }
+
+    #[test]
+    fn deeply_nested_marker_is_rejected_and_drops_without_recursion() {
+        assert_eq!(
+            Nested::<100_000>::from_bytes(&mut [0x5a]),
+            Err(Error::NestingExceedsMaxDepth)
+        );
+    }
+}
+
 mod test_get_size_saturates {
     use super::*;
     use binary_sv2::decodable::{DecodableField, FieldMarker};
