@@ -879,6 +879,74 @@ mod test_deep_encodable_field {
     }
 }
 
+mod test_get_size_saturates {
+    use super::*;
+    use binary_sv2::decodable::{DecodableField, FieldMarker};
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Huge;
+
+    impl GetSize for Huge {
+        fn get_size(&self) -> usize {
+            usize::MAX
+        }
+    }
+
+    impl<'a> From<Huge> for EncodableField<'a> {
+        fn from(_: Huge) -> Self {
+            EncodableField::Struct(vec![])
+        }
+    }
+
+    impl<'a> Decodable<'a> for Huge {
+        fn get_structure(_: &[u8]) -> Result<Vec<FieldMarker>, Error> {
+            Ok(vec![FieldMarker::Raw(0)])
+        }
+
+        fn from_decoded_fields(_: Vec<DecodableField<'a>>) -> Result<Self, Error> {
+            Ok(Huge)
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct TwoHuge<'decoder> {
+        a: Huge,
+        b: Huge,
+        c: B0255<'decoder>,
+    }
+
+    #[test]
+    fn sequence_sizes_saturate() {
+        assert_eq!(
+            Seq0255::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(
+            Seq0255Owned::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(
+            Seq064K::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(
+            Seq064KOwned::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(Sv2Option::new(Some(Huge)).get_size(), usize::MAX);
+        assert_eq!(Sv2OptionOwned::new(Some(Huge)).get_size(), usize::MAX);
+    }
+
+    #[test]
+    fn derived_struct_size_saturates() {
+        let mut bytes = [0u8];
+        let message: TwoHuge = from_bytes(&mut bytes).unwrap();
+
+        assert_eq!(message.get_size(), usize::MAX);
+        assert_eq!(message.into_owned().get_size(), usize::MAX);
+    }
+}
+
 mod test_seq_decode_ast {
     use super::*;
     use binary_sv2::decodable::FieldMarker;
