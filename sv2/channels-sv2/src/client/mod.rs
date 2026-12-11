@@ -44,15 +44,19 @@ pub const MAX_PAST_JOBS: usize = 16;
 
 /// Maximum number of accepted-share hashes a client channel retains for duplicate detection.
 ///
-/// 4 096 hashes is one 128 KB allocation, which keeps the `no_std`/embedded use case viable:
-/// the bound has to be affordable on the smallest supported device, since an adversarial
-/// upstream advertising a trivial target can drive the cache to it at message speed.
+/// Within the bound, hashes are also dropped by chain tip, see
+/// [`ShareAccounting::set_prev_hash`](share_accounting::ShareAccounting::set_prev_hash).
+///
+/// 4 096 entries of 33 bytes is one 132 KiB allocation, which keeps the `no_std`/embedded use
+/// case viable: the bound has to be affordable on the smallest supported device, since an
+/// adversarial upstream advertising a trivial target can drive the cache to it at message speed.
 ///
 /// A client cache does not need to hold a whole chain tip's worth of shares. It exists to catch
 /// a share source re-submitting work it already sent — a retransmit or a buggy loop, which
-/// arrives within seconds — not to reconcile a tip. 4 096 covers ~11 hours of history for a
-/// typical 6 shares/min channel and ~7 minutes for a very busy 600 shares/min proxy channel,
-/// far beyond any realistic duplicate window in both cases. Overflow evicts oldest-first, and
+/// arrives within seconds — not to reconcile a tip. On its own, 4 096 would cover ~11 hours of
+/// history for a typical 6 shares/min channel and ~7 minutes for a very busy 600 shares/min
+/// proxy channel, far beyond any realistic duplicate window in both cases; dropping hashes by
+/// chain tip cuts the former to the few tips retained. Overflow evicts oldest-first, and
 /// an evicted-then-replayed hash costs one double-counted local statistic: an accepted replay
 /// window, see [`ShareAccounting`](share_accounting::ShareAccounting) for why clients do not
 /// fail hard at the bound.

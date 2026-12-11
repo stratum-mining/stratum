@@ -549,7 +549,7 @@ impl StandardChannel {
     /// Only for testing purposes, not meant to be used in real apps.
     #[cfg(test)]
     fn set_chain_tip(&mut self, chain_tip: ChainTip) {
-        self.chain_tip = Some(chain_tip);
+        self.update_chain_tip(chain_tip);
     }
 
     /// Returns a reference to the share accounting state for this channel.
@@ -747,9 +747,10 @@ impl StandardChannel {
     /// it, as no Template Distribution message refers to it.
     ///
     /// The previously active job and all past jobs go stale, the other future jobs are dropped,
-    /// the chain tip is updated and accepted-share hashes are flushed if `prev_hash` changed, see
-    /// [`ShareAccounting::flush_seen_shares`]. Returns [`StandardChannelError::JobIdNotFound`] if
-    /// no future job carries `job_id`, leaving the channel unchanged.
+    /// and the chain tip is updated; accepted-share hashes are retained for the current
+    /// `prev_hash` and the [`crate::PAST_PREV_HASHES`] most recently left ones, see
+    /// [`ShareAccounting::set_prev_hash`]. Returns [`StandardChannelError::JobIdNotFound`] if no
+    /// future job carries `job_id`, leaving the channel unchanged.
     pub fn activate_future_job(
         &mut self,
         job_id: u32,
@@ -774,17 +775,10 @@ impl StandardChannel {
         Ok(())
     }
 
-    /// Updates the chain tip, flushing accepted-share hashes only if `prev_hash` changed: a
-    /// repeated tip commits to the same header space, see
-    /// [`ShareAccounting::flush_seen_shares`].
+    /// Updates the chain tip, telling share accounting which `prev_hash` shares are now mined
+    /// on, see [`ShareAccounting::set_prev_hash`].
     fn update_chain_tip(&mut self, chain_tip: ChainTip) {
-        if self
-            .chain_tip
-            .as_ref()
-            .is_some_and(|current| current.prev_hash() != chain_tip.prev_hash())
-        {
-            self.share_accounting.flush_seen_shares();
-        }
+        self.share_accounting.set_prev_hash(chain_tip.prev_hash());
         self.chain_tip = Some(chain_tip);
     }
 
@@ -803,8 +797,9 @@ impl StandardChannel {
     ///
     /// All past jobs are cleared.
     ///
-    /// Accepted-share hashes are flushed only if `prev_hash` actually changed: a repeated tip
-    /// commits to the same header space, see [`ShareAccounting::flush_seen_shares`].
+    /// Accepted-share hashes are retained across the tip change, for the current `prev_hash` and
+    /// the [`crate::PAST_PREV_HASHES`] most recently left ones, see
+    /// [`ShareAccounting::set_prev_hash`].
     pub fn on_set_new_prev_hash(
         &mut self,
         set_new_prev_hash: SetNewPrevHash,
@@ -3366,10 +3361,10 @@ mod tests {
 
     #[test]
     fn test_validate_share_fails_once_seen_shares_budget_is_exhausted() {
-        // Regression test: `seen_shares` grows with every accepted share and is only flushed on
-        // chain-tip transitions, whose timing the peer controls. The budget derived from the
-        // channel's expected share rate must turn overflow into an explicit error (so the
-        // embedding application closes the channel) instead of unbounded memory growth.
+        // Regression test: `seen_shares` grows with every accepted share, and a chain-tip
+        // transition does not release it (see ShareAccounting::set_prev_hash). The budget derived
+        // from the channel's expected share rate must turn overflow into an explicit error (so
+        // the embedding application closes the channel) instead of unbounded memory growth.
         let standard_channel_id = 1;
 
         let extranonce_prefix = [
@@ -3686,7 +3681,7 @@ mod tests {
 
         // the peer repeats the tip under a new template_id: same header space, new job_id
         standard_channel
-            .on_new_template(template(2), coinbase_reward_outputs)
+            .on_new_template(template(2), coinbase_reward_outputs.clone())
             .unwrap();
         standard_channel
             .on_set_new_prev_hash(set_new_prev_hash(2))
@@ -3711,6 +3706,162 @@ mod tests {
                 .get_share_accounting()
                 .get_shares_accepted(),
             1
+        );
+
+        // the channel leaves the tip and returns to it: the job of the returning tip commits to
+        // the same headers again, so the proof credited during the first visit stays a duplicate
+        for (template_id, prev_hash) in [(3, [7; 32].into()), (4, prev_hash.clone())] {
+            standard_channel
+                .on_new_template(template(template_id), coinbase_reward_outputs.clone())
+                .unwrap();
+            standard_channel
+                .on_set_new_prev_hash(SetNewPrevHashTdp {
+                    prev_hash,
+                    ..set_new_prev_hash(template_id)
+                })
+                .unwrap();
+        }
+        let returning_job_id = standard_channel.get_active_job().unwrap().get_job_id();
+        assert!(matches!(
+            standard_channel.validate_share(share(2, returning_job_id)),
+            Err(ShareValidationError::DuplicateShare(_))
+        ));
+        assert_eq!(
+            standard_channel
+                .get_share_accounting()
+                .get_shares_accepted(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_set_new_prev_hash_moves_seen_shares_through_the_retained_tips() {
+        // Every SetNewPrevHash that carries another prev_hash is a tip change for share
+        // accounting. A proof credited on a tip stays a duplicate when the channel returns to it
+        // after PAST_PREV_HASHES other tips, and the tip is forgotten after one more than
+        // that: the hashes of a left tip are released, not held for the life of the channel.
+        let standard_channel_id = 1;
+        let extranonce_prefix = [
+            83, 116, 114, 97, 116, 117, 109, 32, 86, 50, 32, 83, 82, 73, 32, 80, 111, 111, 108, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]
+        .to_vec();
+        let max_target = Target::from_le_bytes([0xff; 32]);
+        let mut standard_channel = StandardChannel::new(
+            standard_channel_id,
+            "user_identity".to_string(),
+            ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
+            max_target,
+            1.0,
+            100,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // permissive channel target, so that the share is accepted under every job
+        standard_channel.set_target(max_target).unwrap();
+
+        let pubkey_hash = [
+            235, 225, 183, 220, 194, 147, 204, 170, 14, 231, 67, 168, 111, 137, 223, 130, 88, 194,
+            8, 252,
+        ];
+        let mut script_bytes = vec![0]; // SegWit version 0
+        script_bytes.push(20); // Push 20 bytes (length of pubkey hash)
+        script_bytes.extend_from_slice(&pubkey_hash);
+        let coinbase_reward_outputs = vec![TxOut {
+            value: Amount::from_sat(SATS_AVAILABLE_IN_TEMPLATE),
+            script_pubkey: ScriptBuf::from(script_bytes),
+        }];
+
+        // network target: 000000000000d7c0... (hard, so no accidental BlockFound)
+        let prev_hash = [
+            154, 124, 239, 231, 221, 122, 160, 173, 164, 175, 87, 33, 74, 214, 191, 107, 73, 34, 0,
+            162, 227, 16, 44, 40, 33, 73, 0, 0, 0, 0, 0, 0,
+        ];
+        let share = |sequence_number: u32, job_id: u32| SubmitSharesStandardOwned {
+            channel_id: standard_channel_id,
+            sequence_number,
+            job_id,
+            nonce: 0,
+            ntime: 1745596910,
+            version: 536870912,
+        };
+        let mut template_id = 0;
+        // the same template activated on `prev_hash`, after being activated on each of
+        // `other_tips`
+        let mut job_on_prev_hash_after = |channel: &mut StandardChannel, other_tips: &[u8]| {
+            for tip in other_tips.iter().map(|tip| [*tip; 32]).chain([prev_hash]) {
+                template_id += 1;
+                let template = NewTemplate {
+                    template_id,
+                    future_template: true,
+                    version: 536870912,
+                    coinbase_tx_version: 2,
+                    coinbase_prefix: vec![2, 159, 0, 0].try_into().unwrap(),
+                    coinbase_tx_input_sequence: 4294967294,
+                    coinbase_tx_value_remaining: SATS_AVAILABLE_IN_TEMPLATE,
+                    coinbase_tx_outputs_count: 1,
+                    coinbase_tx_outputs: vec![
+                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
+                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
+                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
+                    ]
+                    .try_into()
+                    .unwrap(),
+                    coinbase_tx_locktime: 158,
+                    merkle_path: vec![].try_into().unwrap(),
+                };
+                channel
+                    .on_new_template(template, coinbase_reward_outputs.clone())
+                    .unwrap();
+                channel
+                    .on_set_new_prev_hash(SetNewPrevHashTdp {
+                        template_id,
+                        prev_hash: tip.into(),
+                        ntime_start: 1745596910,
+                        n_bits: 453040064,
+                        target: [0xff; 32].into(),
+                    })
+                    .unwrap();
+            }
+            channel.get_active_job().unwrap().get_job_id()
+        };
+        let past_tips = crate::PAST_PREV_HASHES as u8;
+
+        let job_id = job_on_prev_hash_after(&mut standard_channel, &[]);
+        assert!(matches!(
+            standard_channel.validate_share(share(0, job_id)),
+            Ok(ShareValidationResult::Valid(_))
+        ));
+
+        // as many other tips as are retained: still a duplicate
+        let other_tips: Vec<u8> = (1..=past_tips).collect();
+        let job_id = job_on_prev_hash_after(&mut standard_channel, &other_tips);
+        assert!(matches!(
+            standard_channel.validate_share(share(1, job_id)),
+            Err(ShareValidationError::DuplicateShare(_))
+        ));
+        assert_eq!(
+            standard_channel
+                .get_share_accounting()
+                .get_shares_accepted(),
+            1
+        );
+
+        // one more: the tip was forgotten on the way, so its hashes no longer count
+        let other_tips: Vec<u8> = (101..=101 + past_tips).collect();
+        let job_id = job_on_prev_hash_after(&mut standard_channel, &other_tips);
+        assert!(matches!(
+            standard_channel.validate_share(share(2, job_id)),
+            Ok(ShareValidationResult::Valid(_))
+        ));
+        assert_eq!(
+            standard_channel
+                .get_share_accounting()
+                .get_shares_accepted(),
+            2
         );
     }
 
