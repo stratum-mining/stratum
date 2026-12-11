@@ -926,6 +926,30 @@ mod test_deep_field_marker {
     }
 
     #[test]
+    fn debug_output_keeps_the_nesting() {
+        let marker = FieldMarker::Struct(vec![
+            u8::get_marker(),
+            FieldMarker::Struct(vec![u16::get_marker(), FieldMarker::Raw(4)]),
+        ]);
+
+        assert_eq!(
+            format!("{:?}", marker),
+            "Struct([Primitive(U8), Struct([Primitive(U16), Raw(4)])])"
+        );
+        assert_eq!(
+            format!("{:#?}", nested(2)),
+            "Struct([\n    Struct([\n        Primitive(\n            U8,\n        ),\n    ]),\n])"
+        );
+    }
+
+    #[test]
+    fn debug_output_stops_descending_past_the_depth_limit() {
+        let expected = format!("{}Struct(..){}", "Struct([".repeat(32), "])".repeat(32));
+
+        assert_eq!(format!("{:?}", nested(100_000)), expected);
+    }
+
+    #[test]
     fn deeply_nested_marker_is_rejected_and_drops_without_recursion() {
         assert_eq!(
             Nested::<100_000>::from_bytes(&mut [0x5a]),
