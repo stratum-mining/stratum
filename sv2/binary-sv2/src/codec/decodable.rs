@@ -7,7 +7,7 @@ use crate::{
     Error,
 };
 use alloc::vec::Vec;
-use core::convert::TryFrom;
+use core::{convert::TryFrom, fmt};
 
 // Nesting past this many struct levels is rejected, which bounds the recursion of the walks below.
 const MAX_STRUCT_DEPTH: usize = 32;
@@ -89,7 +89,7 @@ pub enum PrimitiveMarker {
 ///
 /// A marker nested more than 32 [`FieldMarker::Struct`] levels deep is rejected with
 /// [`Error::NestingExceedsMaxDepth`] when sized or decoded.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum FieldMarker {
     /// A primitive data type.
     Primitive(PrimitiveMarker),
@@ -99,6 +99,32 @@ pub enum FieldMarker {
 
     /// A span of the given size whose owner decodes it directly from the bytes.
     Raw(usize),
+}
+
+impl fmt::Debug for FieldMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DebugAt(self, 0).fmt(f)
+    }
+}
+
+// Formats a marker with its nesting, down to `MAX_STRUCT_DEPTH` struct levels.
+struct DebugAt<'s>(&'s FieldMarker, usize);
+
+impl fmt::Debug for DebugAt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            FieldMarker::Primitive(p) => f.debug_tuple("Primitive").field(p).finish(),
+            FieldMarker::Raw(size) => f.debug_tuple("Raw").field(size).finish(),
+            FieldMarker::Struct(_) if self.1 == MAX_STRUCT_DEPTH => f.write_str("Struct(..)"),
+            FieldMarker::Struct(ps) => {
+                f.write_str("Struct(")?;
+                f.debug_list()
+                    .entries(ps.iter().map(|p| DebugAt(p, self.1 + 1)))
+                    .finish()?;
+                f.write_str(")")
+            }
+        }
+    }
 }
 
 /// Trait for retrieving the [`FieldMarker`] associated with a type.
