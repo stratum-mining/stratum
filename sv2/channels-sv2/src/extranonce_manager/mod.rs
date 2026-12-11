@@ -26,15 +26,21 @@
 //! [`ExtranonceAllocator::from_upstream_prefix`], take `local_prefix_bytes`, so the
 //! four-region layout is symmetric across pool and proxy/client cases.
 //!
+//! Both also take a `seed` from which each channel's `local_index` is derived,
+//! so that a client cannot tell which prefix a channel is going to be assigned.
+//! See [`ExtranonceAllocator`] for what the seed must be.
+//!
 //! # Memory
 //!
-//! The allocator uses an internal bitmap of `max_channels` bits. Reference:
+//! The allocator uses two internal bitmaps of `max_channels` bits each, and one more for each
+//! `prev_hash` it keeps track of, [`PAST_PREV_HASHES`] + 1 at most. Reference, with all of
+//! them in use:
 //!
 //! | `max_channels` | `local_index` bytes | Bitmap memory |
 //! |----------------|---------------------|---------------|
-//! | 256            | 1                   | 32 B          |
-//! | 65,536         | 2                   | 8 KB          |
-//! | 16,777,216     | 3                   | 2 MB          |
+//! | 256            | 1                   | 192 B         |
+//! | 65,536         | 2                   | 48 KB         |
+//! | 16,777,216     | 3                   | 12 MB         |
 //!
 //! # Lifecycle
 //!
@@ -43,8 +49,13 @@
 //! [`AllocatedExtranoncePrefix`] — a type-level guarantee that the prefix
 //! holds a reservation in the allocator's bitmap.
 //!
-//! **The allocation is released automatically when the
-//! [`AllocatedExtranoncePrefix`] is dropped.** Server-side channel
+//! **The allocation ends automatically when the
+//! [`AllocatedExtranoncePrefix`] is dropped, and its `local_index` becomes
+//! available again once [`ExtranonceAllocator::set_prev_hash`] releases
+//! it.** Until then a second channel cannot be handed the prefix of a dropped
+//! one, whose shares its client could otherwise submit again: the application
+//! reports every `prev_hash` its channels work on, see the method for the
+//! exact point. Server-side channel
 //! constructors (e.g.
 //! [`server::extended::ExtendedChannel::new_for_pool`](crate::server::extended::ExtendedChannel::new_for_pool))
 //! take [`AllocatedExtranoncePrefix`] directly, so the allocator's
@@ -52,13 +63,13 @@
 //! constructors take the wider [`ExtranoncePrefix`] (which an
 //! [`AllocatedExtranoncePrefix`] converts into via [`Into`]), since
 //! client-held prefixes legitimately come from both wire and allocator
-//! sources. There is no manual release API — ownership enforces the
-//! lifecycle.
+//! sources. There is no manual release API for a single prefix — ownership
+//! enforces the lifecycle.
 //!
-//! Internally this is implemented by having the allocator hold its bitmap
-//! in an `Arc` and giving each outstanding prefix a `Weak` reference to it.
-//! The prefix's `Drop` upgrades the `Weak`, clears its bit via an atomic
-//! operation, and returns. If the allocator has already been dropped, the
+//! Internally this is implemented by having the allocator hold a bitmap of
+//! dropped indices in an `Arc` and giving each outstanding prefix a `Weak`
+//! reference to it. The prefix's `Drop` upgrades the `Weak`, sets its bit via
+//! an atomic operation, and returns. If the allocator has already been dropped, the
 //! upgrade fails and `Drop` becomes a silent no-op (safe: nothing to update).
 //!
 //! # Usage
@@ -77,16 +88,24 @@
 //! // Pool: 20-byte extranonce, 2-byte server identifier, up to 65 536 channels.
 //! // Layout: upstream(0) + local_prefix(2) + local_index(2) = 4;
 //! // rollable = 20 − 4 = 16.
+//! # let seed = [0; 16];
 //! let mut allocator = ExtranonceAllocator::new(
 //!     vec![0x00, 0x01],           // local_prefix_bytes (server identifier)
 //!     20,                         // total_extranonce_len
 //!     65_536,                     // max_channels
+//!     seed,                       // 16 bytes from a CSPRNG
 //! ).unwrap();
 //!
 //! let prefix = allocator.allocate_standard().unwrap();
 //! // Pass `prefix` directly to the channel constructor — the channel
-//! // takes ownership, and the allocation is released automatically when
+//! // takes ownership, and the allocation ends automatically when
 //! // the channel (and thus the prefix) is dropped.
+//!
+//! // Report every `prev_hash` that shares are accepted on. A dropped prefix
+//! // becomes available again once the allocator no longer tracks any of the
+//! // ones its channel could have worked on.
+//! # let prev_hash = [0; 32].into();
+//! allocator.set_prev_hash(prev_hash);
 //! ```
 //!
 //! ## JDC / Translator / Proxies (receives upstream extranonce prefix)
@@ -102,12 +121,14 @@
 //! ```
 //! use channels_sv2::extranonce_manager::ExtranonceAllocator;
 //!
+//! # let seed = [0; 16];
 //! let upstream_prefix = vec![0xAA, 0xBB, 0xCC, 0xDD];
 //! let mut allocator = ExtranonceAllocator::from_upstream_prefix(
 //!     upstream_prefix,
 //!     Vec::new(), // local_prefix_bytes: none in this example
 //!     20,         // total_extranonce_len
 //!     65_536,     // max_channels
+//!     seed,       // 16 bytes from a CSPRNG
 //! ).unwrap();
 //!
 //! // Layout: upstream(4) + local_prefix(0) + local_index(2) = 6;
@@ -128,6 +149,7 @@
 //! let downstream_rollable: u8 = 4;
 //! let total: u8 = 20;
 //! let max_channels: u32 = 256;
+//! # let seed = [0; 16];
 //!
 //! // upstream(4) + local_index(1) + rollable(4) = 9; slack = 11.
 //! let local_prefix_bytes = vec![0x42; 11];
@@ -136,6 +158,7 @@
 //!     local_prefix_bytes,
 //!     total,
 //!     max_channels,
+//!     seed,
 //! ).unwrap();
 //!
 //! assert_eq!(allocator.rollable_extranonce_size(), downstream_rollable);
@@ -145,7 +168,7 @@ pub mod allocator;
 mod bitvector;
 pub mod prefix;
 
-pub use allocator::{ExtranonceAllocator, ExtranonceAllocatorError};
+pub use allocator::{ExtranonceAllocator, ExtranonceAllocatorError, PAST_PREV_HASHES};
 pub use prefix::{AllocatedExtranoncePrefix, ExtranoncePrefix, ExtranoncePrefixError};
 
 /// Maximum extranonce length in bytes (Sv2 spec).
