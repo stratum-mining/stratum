@@ -863,6 +863,33 @@ mod test_deep_encodable_field {
     }
 
     #[test]
+    fn debug_output_keeps_the_nesting() {
+        let field = EncodableField::Struct(vec![
+            EncodableField::Primitive(EncodablePrimitive::U8(7)),
+            EncodableField::Struct(vec![
+                EncodableField::Primitive(EncodablePrimitive::U8(1)),
+                EncodableField::Primitive(EncodablePrimitive::U16(2)),
+            ]),
+        ]);
+
+        assert_eq!(
+            format!("{:?}", field),
+            "Struct([Primitive(U8(7)), Struct([Primitive(U8(1)), Primitive(U16(2))])])"
+        );
+        assert_eq!(
+            format!("{:#?}", nested(2)),
+            "Struct([\n    Struct([\n        Primitive(\n            U8(\n                90,\n            ),\n        ),\n    ]),\n])"
+        );
+    }
+
+    #[test]
+    fn debug_output_stops_descending_past_the_depth_limit() {
+        let expected = format!("{}Struct(..){}", "Struct([".repeat(32), "])".repeat(32));
+
+        assert_eq!(format!("{:?}", nested(100_000)), expected);
+    }
+
+    #[test]
     fn encode_reports_offset_past_buffer_end() {
         let field = EncodableField::Struct(vec![
             EncodableField::Primitive(EncodablePrimitive::U8(1)),
@@ -876,6 +903,153 @@ mod test_deep_encodable_field {
         let empty = EncodableField::Struct(vec![]);
         assert_eq!(empty.encode(&mut dst, 1), Ok(0));
         assert_eq!(empty.encode(&mut dst, 2), Err(Error::WriteError(2, 1)));
+    }
+}
+
+mod test_deep_field_marker {
+    use super::*;
+    use binary_sv2::decodable::{DecodableField, FieldMarker};
+
+    fn nested(depth: usize) -> FieldMarker {
+        let mut marker = u8::get_marker();
+        for _ in 0..depth {
+            marker = FieldMarker::Struct(vec![marker]);
+        }
+        marker
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Nested<const DEPTH: usize>(u8);
+
+    impl<'a, const DEPTH: usize> Decodable<'a> for Nested<DEPTH> {
+        fn get_structure(_: &[u8]) -> Result<Vec<FieldMarker>, Error> {
+            Ok(vec![nested(DEPTH)])
+        }
+
+        fn from_decoded_fields(mut data: Vec<DecodableField<'a>>) -> Result<Self, Error> {
+            let mut field = data.pop().ok_or(Error::NoDecodableFieldPassed)?;
+            while let DecodableField::Struct(mut inner) = field {
+                field = inner.pop().ok_or(Error::NoDecodableFieldPassed)?;
+            }
+            u8::from_decoded_fields(vec![field]).map(Self)
+        }
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_decodes() {
+        assert_eq!(Nested::<32>::from_bytes(&mut [0x5a]), Ok(Nested(0x5a)));
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_an_error() {
+        assert_eq!(
+            Nested::<33>::from_bytes(&mut [0x5a]),
+            Err(Error::NestingExceedsMaxDepth)
+        );
+        assert_eq!(
+            nested(33).size_hint_(&[0x5a], 0),
+            Err(Error::NestingExceedsMaxDepth)
+        );
+    }
+
+    #[test]
+    fn debug_output_keeps_the_nesting() {
+        let marker = FieldMarker::Struct(vec![
+            u8::get_marker(),
+            FieldMarker::Struct(vec![u16::get_marker(), FieldMarker::Raw(4)]),
+        ]);
+
+        assert_eq!(
+            format!("{:?}", marker),
+            "Struct([Primitive(U8), Struct([Primitive(U16), Raw(4)])])"
+        );
+        assert_eq!(
+            format!("{:#?}", nested(2)),
+            "Struct([\n    Struct([\n        Primitive(\n            U8,\n        ),\n    ]),\n])"
+        );
+    }
+
+    #[test]
+    fn debug_output_stops_descending_past_the_depth_limit() {
+        let expected = format!("{}Struct(..){}", "Struct([".repeat(32), "])".repeat(32));
+
+        assert_eq!(format!("{:?}", nested(100_000)), expected);
+    }
+
+    #[test]
+    fn deeply_nested_marker_is_rejected_and_drops_without_recursion() {
+        assert_eq!(
+            Nested::<100_000>::from_bytes(&mut [0x5a]),
+            Err(Error::NestingExceedsMaxDepth)
+        );
+    }
+}
+
+mod test_get_size_saturates {
+    use super::*;
+    use binary_sv2::decodable::{DecodableField, FieldMarker};
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Huge;
+
+    impl GetSize for Huge {
+        fn get_size(&self) -> usize {
+            usize::MAX
+        }
+    }
+
+    impl<'a> From<Huge> for EncodableField<'a> {
+        fn from(_: Huge) -> Self {
+            EncodableField::Struct(vec![])
+        }
+    }
+
+    impl<'a> Decodable<'a> for Huge {
+        fn get_structure(_: &[u8]) -> Result<Vec<FieldMarker>, Error> {
+            Ok(vec![FieldMarker::Raw(0)])
+        }
+
+        fn from_decoded_fields(_: Vec<DecodableField<'a>>) -> Result<Self, Error> {
+            Ok(Huge)
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct TwoHuge<'decoder> {
+        a: Huge,
+        b: Huge,
+        c: B0255<'decoder>,
+    }
+
+    #[test]
+    fn sequence_sizes_saturate() {
+        assert_eq!(
+            Seq0255::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(
+            Seq0255Owned::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(
+            Seq064K::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(
+            Seq064KOwned::new(vec![Huge, Huge]).unwrap().get_size(),
+            usize::MAX
+        );
+        assert_eq!(Sv2Option::new(Some(Huge)).get_size(), usize::MAX);
+        assert_eq!(Sv2OptionOwned::new(Some(Huge)).get_size(), usize::MAX);
+    }
+
+    #[test]
+    fn derived_struct_size_saturates() {
+        let mut bytes = [0u8];
+        let message: TwoHuge = from_bytes(&mut bytes).unwrap();
+
+        assert_eq!(message.get_size(), usize::MAX);
+        assert_eq!(message.into_owned().get_size(), usize::MAX);
     }
 }
 

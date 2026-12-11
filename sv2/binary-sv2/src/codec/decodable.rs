@@ -7,7 +7,10 @@ use crate::{
     Error,
 };
 use alloc::vec::Vec;
-use core::convert::TryFrom;
+use core::{convert::TryFrom, fmt};
+
+// Nesting past this many struct levels is rejected, which bounds the recursion of the walks below.
+const MAX_STRUCT_DEPTH: usize = 32;
 
 /// Custom deserialization of types from binary data.
 ///
@@ -83,7 +86,9 @@ pub enum PrimitiveMarker {
 /// A `FieldMarker` is a primitive, a nested structure, or a raw span of bytes that the owning
 /// type decodes itself. The marker helps the decoder understand the layout and type of each field
 /// in the data, guiding the decoding process.
-#[derive(Debug, Clone)]
+///
+/// A marker nested more than 32 [`FieldMarker::Struct`] levels deep is rejected with
+/// [`Error::NestingExceedsMaxDepth`] when sized or decoded.
 pub enum FieldMarker {
     /// A primitive data type.
     Primitive(PrimitiveMarker),
@@ -93,6 +98,32 @@ pub enum FieldMarker {
 
     /// A span of the given size whose owner decodes it directly from the bytes.
     Raw(usize),
+}
+
+impl fmt::Debug for FieldMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DebugAt(self, 0).fmt(f)
+    }
+}
+
+// Formats a marker with its nesting, down to `MAX_STRUCT_DEPTH` struct levels.
+struct DebugAt<'s>(&'s FieldMarker, usize);
+
+impl fmt::Debug for DebugAt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            FieldMarker::Primitive(p) => f.debug_tuple("Primitive").field(p).finish(),
+            FieldMarker::Raw(size) => f.debug_tuple("Raw").field(size).finish(),
+            FieldMarker::Struct(_) if self.1 == MAX_STRUCT_DEPTH => f.write_str("Struct(..)"),
+            FieldMarker::Struct(ps) => {
+                f.write_str("Struct(")?;
+                f.debug_list()
+                    .entries(ps.iter().map(|p| DebugAt(p, self.1 + 1)))
+                    .finish()?;
+                f.write_str(")")
+            }
+        }
+    }
 }
 
 /// Trait for retrieving the [`FieldMarker`] associated with a type.
@@ -139,6 +170,9 @@ pub enum DecodablePrimitive<'a> {
 /// Once the raw data is decoded, it is either classified as a primitive (e.g., integer, Boolean)
 /// or a struct, which may itself contain multiple decoded fields. This type encapsulates that
 /// distinction.
+///
+/// Decoding never produces more than 32 nested [`DecodableField::Struct`] levels, because a
+/// deeper [`FieldMarker`] is rejected first.
 #[derive(Debug)]
 pub enum DecodableField<'a> {
     /// Primitive field.
@@ -191,20 +225,21 @@ impl SizeHint for FieldMarker {
     }
 
     fn size_hint_(&self, data: &[u8], offset: usize) -> Result<usize, Error> {
-        match self {
-            Self::Primitive(p) => p.size_hint_(data, offset),
-            Self::Struct(ps) => {
-                let mut size = 0;
-                for p in ps {
-                    size += p.size_hint_(data, offset + size)?;
-                }
-                Ok(size)
-            }
-            Self::Raw(size) => {
-                if data.len().saturating_sub(offset) >= *size {
-                    Ok(*size)
-                } else {
-                    Err(Error::ReadError(data.len(), offset.saturating_add(*size)))
+        self.size_hint_at(data, offset, 0)
+    }
+}
+
+/// Drops nested structs iteratively, so structural depth cannot exhaust the stack.
+///
+/// Note that this makes [`FieldMarker`] impossible to destructure by move: consumers have to
+/// match its variants by reference.
+impl Drop for FieldMarker {
+    fn drop(&mut self) {
+        if let Self::Struct(ps) = self {
+            let mut pending = core::mem::take(ps);
+            while let Some(mut field) = pending.pop() {
+                if let Self::Struct(inner) = &mut field {
+                    pending.append(inner);
                 }
             }
         }
@@ -365,6 +400,29 @@ impl GetSize for DecodablePrimitive<'_> {
 }
 
 impl FieldMarker {
+    fn size_hint_at(&self, data: &[u8], offset: usize, depth: usize) -> Result<usize, Error> {
+        match self {
+            Self::Primitive(p) => p.size_hint_(data, offset),
+            Self::Struct(ps) => {
+                if depth == MAX_STRUCT_DEPTH {
+                    return Err(Error::NestingExceedsMaxDepth);
+                }
+                let mut size = 0;
+                for p in ps {
+                    size += p.size_hint_at(data, offset + size, depth + 1)?;
+                }
+                Ok(size)
+            }
+            Self::Raw(size) => {
+                if data.len().saturating_sub(offset) >= *size {
+                    Ok(*size)
+                } else {
+                    Err(Error::ReadError(data.len(), offset.saturating_add(*size)))
+                }
+            }
+        }
+    }
+
     // Implements the decoding functionality for a `FieldMarker`.
     // Depending on whether the field is primitive or structured, this method decodes the
     // corresponding data. If the field is a structure, it recursively decodes each nested field
