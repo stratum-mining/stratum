@@ -7,6 +7,9 @@ use crate::{
     Error,
 };
 use alloc::vec::Vec;
+use core::fmt;
+
+const MAX_DEBUG_DEPTH: usize = 32;
 
 /// The `Encodable` trait defines the interface for encoding a type into bytes.
 ///
@@ -150,7 +153,6 @@ impl GetSize for EncodablePrimitive<'_> {
 /// Each [`EncodableField`] represents either a primitive value or a collection of values
 /// (a struct). The encoding process for [`EncodableField`] supports nesting, allowing
 /// for complex hierarchical data structures to be serialized.
-#[derive(Debug)]
 pub enum EncodableField<'a> {
     /// Represents a primitive value
     ///
@@ -213,6 +215,31 @@ impl<'s, 'a> Iterator for Primitives<'s, 'a> {
                     .stack
                     .push(core::mem::replace(&mut self.current, ps.iter())),
                 None => self.current = self.stack.pop()?,
+            }
+        }
+    }
+}
+
+impl fmt::Debug for EncodableField<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DebugAt(self, 0).fmt(f)
+    }
+}
+
+// Formats a field with its nesting, down to `MAX_DEBUG_DEPTH` struct levels.
+struct DebugAt<'s, 'a>(&'s EncodableField<'a>, usize);
+
+impl fmt::Debug for DebugAt<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            EncodableField::Primitive(p) => f.debug_tuple("Primitive").field(p).finish(),
+            EncodableField::Struct(_) if self.1 == MAX_DEBUG_DEPTH => f.write_str("Struct(..)"),
+            EncodableField::Struct(ps) => {
+                f.write_str("Struct(")?;
+                f.debug_list()
+                    .entries(ps.iter().map(|p| DebugAt(p, self.1 + 1)))
+                    .finish()?;
+                f.write_str(")")
             }
         }
     }
