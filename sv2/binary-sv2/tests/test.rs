@@ -863,6 +863,33 @@ mod test_deep_encodable_field {
     }
 
     #[test]
+    fn debug_output_keeps_the_nesting() {
+        let field = EncodableField::Struct(vec![
+            EncodableField::Primitive(EncodablePrimitive::U8(7)),
+            EncodableField::Struct(vec![
+                EncodableField::Primitive(EncodablePrimitive::U8(1)),
+                EncodableField::Primitive(EncodablePrimitive::U16(2)),
+            ]),
+        ]);
+
+        assert_eq!(
+            format!("{:?}", field),
+            "Struct([Primitive(U8(7)), Struct([Primitive(U8(1)), Primitive(U16(2))])])"
+        );
+        assert_eq!(
+            format!("{:#?}", nested(2)),
+            "Struct([\n    Struct([\n        Primitive(\n            U8(\n                90,\n            ),\n        ),\n    ]),\n])"
+        );
+    }
+
+    #[test]
+    fn debug_output_stops_descending_past_the_depth_limit() {
+        let expected = format!("{}Struct(..){}", "Struct([".repeat(32), "])".repeat(32));
+
+        assert_eq!(format!("{:?}", nested(100_000)), expected);
+    }
+
+    #[test]
     fn encode_reports_offset_past_buffer_end() {
         let field = EncodableField::Struct(vec![
             EncodableField::Primitive(EncodablePrimitive::U8(1)),
