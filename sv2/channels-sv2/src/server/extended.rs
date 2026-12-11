@@ -600,6 +600,14 @@ impl ExtendedChannel {
         &self.share_accounting
     }
 
+    /// Closes the current batch of accepted shares before it is full.
+    ///
+    /// Returns `true` if a `SubmitShares.Success` must be sent for it, see
+    /// [`ShareAccounting::close_partial_batch`].
+    pub fn close_partial_share_batch(&mut self) -> bool {
+        self.share_accounting.close_partial_batch()
+    }
+
     /// Updates the channel state with a new template.
     ///
     /// If the template is a future template, the chain tip is not used. At most

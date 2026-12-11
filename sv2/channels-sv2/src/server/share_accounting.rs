@@ -296,8 +296,34 @@ impl ShareAccounting {
     /// Call this after a mid-batch `SubmitShares.Success` is guaranteed to be sent (e.g. on
     /// block-found events) to avoid double-counting shares in the next batch boundary
     /// acknowledgment.
+    ///
+    /// To acknowledge a batch that is not full for any other reason (e.g. on a timer), use
+    /// [`close_partial_batch`](Self::close_partial_batch), which also tells whether there is
+    /// anything to acknowledge.
     pub fn mark_batch_acknowledged(&mut self) {
         self.batch_acknowledged = true;
+    }
+
+    /// Closes the current batch before it is full, so that its shares can be acknowledged
+    /// without waiting for the rest of the batch.
+    ///
+    /// Returns `true` if the batch holds accepted shares that no `SubmitShares.Success` has
+    /// reported yet. The caller must then send one, taking `last_sequence_number` from
+    /// [`get_last_share_sequence_number`](Self::get_last_share_sequence_number),
+    /// `new_submits_accepted_count` from
+    /// [`get_last_batch_accepted`](Self::get_last_batch_accepted) and `new_shares_sum` from
+    /// [`get_last_batch_work_sum`](Self::get_last_batch_work_sum). The next accepted share starts
+    /// a fresh batch.
+    ///
+    /// Returns `false` otherwise: the batch is empty, it has been closed already, or it is full.
+    /// A full batch is not acknowledged through this method: the caller does it as soon as
+    /// [`should_acknowledge`](Self::should_acknowledge) returns `true`.
+    pub fn close_partial_batch(&mut self) -> bool {
+        if self.batch_acknowledged || self.should_acknowledge() || self.last_batch_accepted == 0 {
+            return false;
+        }
+        self.batch_acknowledged = true;
+        true
     }
 
     /// Returns the total number of blocks found on this channel.
@@ -350,6 +376,107 @@ mod tests {
         assert_eq!(accounting.blocks_found, u32::MAX);
         accounting.increment_blocks_found();
         assert_eq!(accounting.blocks_found, u32::MAX);
+    }
+
+    // Feeds `shares` accepted shares of work 1.0 each, acknowledging the way a server does: a full
+    // batch right after the share that fills it, and a partial batch whenever `close_at` says so.
+    // Returns the `(new_submits_accepted_count, new_shares_sum)` of every acknowledgment.
+    fn acknowledgments(
+        accounting: &mut ShareAccounting,
+        shares: u32,
+        close_at: &[u32],
+    ) -> Vec<(u32, u64)> {
+        let mut sent = Vec::new();
+        for sequence_number in 1..=shares {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&sequence_number.to_le_bytes());
+            accounting.update_share_accounting(
+                1.0,
+                sequence_number,
+                bitcoin::hashes::sha256d::Hash::from_byte_array(hash),
+            );
+            if accounting.should_acknowledge()
+                || (close_at.contains(&sequence_number) && accounting.close_partial_batch())
+            {
+                sent.push((
+                    accounting.get_last_batch_accepted(),
+                    accounting.get_last_batch_work_sum(),
+                ));
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn partial_batch_is_reported_once() {
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        assert!(!accounting.close_partial_batch(), "no share accepted yet");
+
+        assert_eq!(acknowledgments(&mut accounting, 3, &[3]), [(3, 3)]);
+        assert!(!accounting.close_partial_batch(), "already closed");
+    }
+
+    #[test]
+    fn every_share_is_reported_exactly_once_across_full_and_partial_batches() {
+        let mut accounting = ShareAccounting::new(4, 1_200);
+
+        // closing is asked for after shares 2, 4, 5, 6 and 11, none of which fills its batch
+        let sent = acknowledgments(&mut accounting, 11, &[2, 4, 5, 6, 11]);
+
+        assert_eq!(sent, [(2, 2), (2, 2), (1, 1), (1, 1), (4, 4), (1, 1)]);
+        assert!(!accounting.close_partial_batch());
+        assert_eq!(
+            sent.iter().map(|(accepted, _)| accepted).sum::<u32>(),
+            accounting.get_shares_accepted()
+        );
+        assert_eq!(
+            sent.iter().map(|(_, work)| work).sum::<u64>(),
+            accounting.get_share_work_sum() as u64
+        );
+    }
+
+    #[test]
+    fn full_batch_is_not_reported_again() {
+        let mut accounting = ShareAccounting::new(4, 1_200);
+
+        assert_eq!(acknowledgments(&mut accounting, 4, &[]), [(4, 4)]);
+
+        assert!(!accounting.close_partial_batch());
+    }
+
+    #[test]
+    fn batch_reported_with_a_block_is_not_reported_again() {
+        let mut accounting = ShareAccounting::new(10, 1_200);
+
+        acknowledgments(&mut accounting, 2, &[]);
+        accounting.mark_batch_acknowledged();
+
+        assert!(!accounting.close_partial_batch());
+    }
+
+    #[test]
+    fn full_batch_reported_with_a_block_is_not_reported_again() {
+        let mut accounting = ShareAccounting::new(2, 1_200);
+
+        assert_eq!(acknowledgments(&mut accounting, 2, &[]), [(2, 2)]);
+        accounting.mark_batch_acknowledged();
+
+        assert!(accounting.should_acknowledge());
+        assert!(!accounting.close_partial_batch());
+        // the next share starts a fresh batch
+        assert_eq!(acknowledgments(&mut accounting, 1, &[1]), [(1, 1)]);
+    }
+
+    #[test]
+    fn batch_size_zero_is_only_acknowledged_by_closing() {
+        let mut accounting = ShareAccounting::new(0, 1_200);
+        assert!(!accounting.close_partial_batch(), "no share accepted yet");
+
+        assert_eq!(
+            acknowledgments(&mut accounting, 5, &[2, 5]),
+            [(2, 2), (3, 3)]
+        );
+        assert!(!accounting.close_partial_batch(), "already closed");
     }
 
     #[test]
