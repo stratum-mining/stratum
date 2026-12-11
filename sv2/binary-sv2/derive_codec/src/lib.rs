@@ -867,7 +867,7 @@ pub fn decodable(item: TokenStream) -> TokenStream {
 
         let size_field = format!(
             "
-            size += self.{}.get_size();
+            size = size.saturating_add(self.{}.get_size());
             ",
             f.name
         );
@@ -966,7 +966,7 @@ pub fn decodable(item: TokenStream) -> TokenStream {
 
     impl ::binary_sv2::GetSize for {}Owned {{
         fn get_size(&self) -> usize {{
-            let mut size = 0;
+            let mut size = 0usize;
             {}
             size
         }}
@@ -1074,11 +1074,11 @@ pub fn decodable(item: TokenStream) -> TokenStream {
 ///
 ///     impl<'decoder> GetSize for Test {
 ///         fn get_size(&self) -> usize {
-///             let mut size = 0;
+///             let mut size = 0usize;
 ///
-///             size += self.a.get_size();
-///             size += self.b.get_size();
-///             size += self.c.get_size();
+///             size = size.saturating_add(self.a.get_size());
+///             size = size.saturating_add(self.b.get_size());
+///             size = size.saturating_add(self.c.get_size());
 ///
 ///             size
 ///         }
@@ -1117,7 +1117,7 @@ pub fn encodable(item: TokenStream) -> TokenStream {
     for f in fields {
         let field = format!(
             "
-            size += self.{}.get_size();
+            size = size.saturating_add(self.{}.get_size());
             ",
             f.name
         );
@@ -1136,7 +1136,7 @@ pub fn encodable(item: TokenStream) -> TokenStream {
             "
             impl{} ::binary_sv2::GetSize for {}{} {{
                 fn get_size(&self) -> usize {{
-                    let mut size = 0;
+                    let mut size = 0usize;
                     {}
                     size
                 }}

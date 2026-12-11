@@ -81,10 +81,10 @@ use core::convert::TryInto;
 //     }
 //     impl<'decoder> GetSize for Test {
 //         fn get_size(&self) -> usize {
-//             let mut size = 0;
-//             size += self.a.get_size();
-//             size += self.b.get_size();
-//             size += self.c.get_size();
+//             let mut size = 0usize;
+//             size = size.saturating_add(self.a.get_size());
+//             size = size.saturating_add(self.b.get_size());
+//             size = size.saturating_add(self.c.get_size());
 //             size
 //         }
 //     }
