@@ -19,12 +19,12 @@ cargo build --features no_std
 ## Prefix updates and allocation lifetime
 
 The allocator divides the extranonce into
-`[upstream_prefix | local_prefix | local_index | rollable]`.
-An extended channel's prefix contains the first three regions; a standard channel's
+`[upstream_prefix | local_prefix | local_index | random | rollable]`.
+An extended channel's prefix contains the first four regions; a standard channel's
 prefix also includes the fixed padding for the rollable region.
 
 An upstream-only update replaces `upstream_prefix` and preserves `local_prefix`,
-`local_index`, standard-channel padding, and the existing allocation bitmap slot.
+`local_index`, `random`, standard-channel padding, and the existing allocation bitmap slot.
 Update the allocator with `ExtranonceAllocator::set_upstream_prefix` and each live
 channel with `set_upstream_extranonce_prefix`. These are separate operations:
 the application must validate the complete transition before applying it and

@@ -5,9 +5,9 @@
 //!
 //! # Extranonce layout
 //!
-//! | upstream_prefix | local_prefix | local_index | rollable |
-//! |:---------------:|:------------:|:-----------:|:--------:|
-//! | upstream node | caller (this node) | allocator | miner |
+//! | upstream_prefix | local_prefix | local_index | random | rollable |
+//! |:---------------:|:------------:|:-----------:|:------:|:--------:|
+//! | upstream node | caller (this node) | allocator | allocator | miner |
 //!
 //! - **upstream_prefix**: Bytes assigned by an upstream node. Empty for a
 //!   Pool / root allocator built with [`ExtranonceAllocator::new`].
@@ -18,16 +18,19 @@
 //! - **local_index**: Per-channel dynamic bytes managed by the allocator —
 //!   each channel gets a unique value. The byte width is derived
 //!   automatically from `max_channels` via [`bytes_needed`].
+//! - **random**: Per-allocation bytes derived from the seed, as many as the
+//!   caller asks for with `random_len`. Can be empty.
 //! - **rollable**: Remaining space for downstream rolling (extended
 //!   channels) or further allocation layers. Standard channels zero-pad
 //!   this portion.
 //!
 //! Both constructors, [`ExtranonceAllocator::new`] and
 //! [`ExtranonceAllocator::from_upstream_prefix`], take `local_prefix_bytes`, so the
-//! four-region layout is symmetric across pool and proxy/client cases.
+//! layout is symmetric across pool and proxy/client cases.
 //!
-//! Both also take a `seed` from which each channel's `local_index` is derived,
-//! so that a client cannot tell which prefix a channel is going to be assigned.
+//! Both also take a `seed` from which each channel's `local_index` and `random`
+//! bytes are derived, so that a client can neither tell which prefix a channel is
+//! going to be assigned nor open channels until it is assigned a given one.
 //! See [`ExtranonceAllocator`] for what the seed must be.
 //!
 //! # Memory
@@ -85,14 +88,16 @@
 //! ```
 //! use channels_sv2::extranonce_manager::ExtranonceAllocator;
 //!
-//! // Pool: 20-byte extranonce, 2-byte server identifier, up to 65 536 channels.
-//! // Layout: upstream(0) + local_prefix(2) + local_index(2) = 4;
-//! // rollable = 20 − 4 = 16.
+//! // Pool: 20-byte extranonce, 2-byte server identifier, up to 65 536 channels,
+//! // 4 random bytes per prefix.
+//! // Layout: upstream(0) + local_prefix(2) + local_index(2) + random(4) = 8;
+//! // rollable = 20 − 8 = 12.
 //! # let seed = [0; 16];
 //! let mut allocator = ExtranonceAllocator::new(
 //!     vec![0x00, 0x01],           // local_prefix_bytes (server identifier)
 //!     20,                         // total_extranonce_len
 //!     65_536,                     // max_channels
+//!     4,                          // random_len
 //!     seed,                       // 16 bytes from a CSPRNG
 //! ).unwrap();
 //!
@@ -128,6 +133,7 @@
 //!     Vec::new(), // local_prefix_bytes: none in this example
 //!     20,         // total_extranonce_len
 //!     65_536,     // max_channels
+//!     0,          // random_len: none in this example
 //!     seed,       // 16 bytes from a CSPRNG
 //! ).unwrap();
 //!
@@ -158,6 +164,7 @@
 //!     local_prefix_bytes,
 //!     total,
 //!     max_channels,
+//!     0, // random_len
 //!     seed,
 //! ).unwrap();
 //!

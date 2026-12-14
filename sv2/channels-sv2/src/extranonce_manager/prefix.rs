@@ -89,7 +89,7 @@ pub struct ExtranoncePrefix {
     ///
     /// For wire-sourced prefixes, the entire prefix is upstream-assigned. For
     /// allocator-produced prefixes, the remaining bytes contain
-    /// `local_prefix | local_index` and, for standard channels, rollable padding.
+    /// `local_prefix | local_index | random` and, for standard channels, rollable padding.
     upstream_prefix_len: u8,
     /// `Some(_)` when the prefix was minted by an allocator; `None` when it
     /// was built from wire bytes via [`ExtranoncePrefix::from_wire`].
@@ -176,7 +176,7 @@ impl ExtranoncePrefix {
     /// For prefixes produced by an
     /// [`ExtranonceAllocator`](super::allocator::ExtranonceAllocator), this
     /// is the boundary in the standard
-    /// `[upstream_prefix | local_prefix | local_index]` layout.
+    /// `[upstream_prefix | local_prefix | local_index | random]` layout.
     ///
     /// For prefixes built via [`from_wire`](Self::from_wire), the entire
     /// prefix is upstream-assigned from the receiving node's perspective, so
@@ -192,8 +192,8 @@ impl ExtranoncePrefix {
         self.upstream_prefix_len
     }
 
-    /// Bytes retained when replacing the upstream region: `local_prefix | local_index`, plus
-    /// any standard-channel rollable padding. Wire-sourced prefixes have no preserved region.
+    /// Bytes retained when replacing the upstream region: `local_prefix | local_index |
+    /// random`, plus any standard-channel rollable padding. Wire-sourced prefixes have no preserved region.
     #[inline]
     pub(crate) fn preserved_len(&self) -> usize {
         self.len() - self.upstream_prefix_len as usize
@@ -203,7 +203,7 @@ impl ExtranoncePrefix {
     ///
     /// Prefixes created by an [`ExtranonceAllocator`](super::allocator::ExtranonceAllocator)
     /// record the boundary after `upstream_prefix`. This method preserves `local_prefix |
-    /// local_index` (and any standard-channel rollable padding) together with the allocator
+    /// local_index | random` (and any standard-channel rollable padding) together with the allocator
     /// ownership record. Keeping that record attached ensures the bitmap slot cannot be reused
     /// while its channel remains live.
     ///
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn upstream_snapshots_release_slot_only_after_last_owner_drops() {
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, 0, [0; 16])
                 .unwrap();
         let mut current: ExtranoncePrefix = allocator.allocate_extended(3).unwrap().into();
         let first = current.snapshot_for_upstream_update(&[0xcc]).unwrap();
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn repeated_upstream_snapshots_are_deduplicated_by_allocation_and_bytes() {
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, 0, [0; 16])
                 .unwrap();
         let mut current: ExtranoncePrefix = allocator.allocate_extended(3).unwrap().into();
         let old_bytes = current.as_bytes().to_vec();
@@ -518,10 +518,10 @@ mod tests {
     #[test]
     fn byte_identical_snapshots_from_distinct_allocators_keep_both_slots() {
         let mut first_allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, 0, [0; 16])
                 .unwrap();
         let mut second_allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, 0, [0; 16])
                 .unwrap();
         let first: ExtranoncePrefix = first_allocator.allocate_extended(3).unwrap().into();
         let second: ExtranoncePrefix = second_allocator.allocate_extended(3).unwrap().into();
@@ -547,7 +547,7 @@ mod tests {
         let wire = ExtranoncePrefix::from_wire(vec![0xaa]).unwrap();
         assert!(wire.snapshot_for_upstream_update(&[0xcc]).is_none());
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, 0, [0; 16])
                 .unwrap();
         let current: ExtranoncePrefix = allocator.allocate_extended(3).unwrap().into();
         assert!(current.snapshot_for_upstream_update(&[0xaa]).is_none());
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn preserved_len_includes_local_index_and_standard_padding() {
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 256, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 256, 0, [0; 16])
                 .unwrap();
         let extended: ExtranoncePrefix = allocator.allocate_extended(3).unwrap().into();
         let standard: ExtranoncePrefix = allocator.allocate_standard().unwrap().into();
@@ -578,7 +578,7 @@ mod tests {
     fn upstream_prefix_update_preserves_local_regions_and_allocation() {
         // a single slot, so that local_index is always 0
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 1, 0, [0; 16])
                 .unwrap();
         let mut prefix: ExtranoncePrefix = allocator.allocate_extended(3).unwrap().into();
 
@@ -607,7 +607,7 @@ mod tests {
     fn oversized_upstream_prefix_update_is_transactional() {
         // a single slot, so that local_index is always 0
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 32, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 32, 1, 0, [0; 16])
                 .unwrap();
         let mut prefix: ExtranoncePrefix = allocator.allocate_extended(29).unwrap().into();
 

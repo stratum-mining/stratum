@@ -37,6 +37,16 @@ use crate::PAST_PREV_HASHES;
 /// allocator with few channels, or with few free ones, cannot make its
 /// prefixes hard to guess, whatever its seed.
 ///
+/// A client does not have to guess, either: it can search the spaces of a
+/// few prefixes and open channels until it is assigned one of them, and the
+/// indices are few enough for that. Every prefix therefore also carries
+/// `random_len` bytes that are derived from the seed for that allocation
+/// alone. An index is not allocated again until
+/// [`set_prev_hash`](Self::set_prev_hash) releases it, and each time it is
+/// allocated, a prefix that the client has searched on it comes up with a
+/// probability of one in `256^random_len`. The application chooses
+/// `random_len`; with 0, prefixes differ by their index alone.
+///
 /// The seed must come from a cryptographically secure random number generator
 /// and must be drawn anew for every allocator, never stored or reused: a fresh
 /// seed is also what keeps an allocator created after a restart from repeating
@@ -46,8 +56,8 @@ use crate::PAST_PREV_HASHES;
 /// # Layout
 ///
 /// ```text
-/// [ upstream_prefix ][ local_prefix ][ local_index ][ rollable ]
-///      upstream          caller         allocator      miner
+/// [ upstream_prefix ][ local_prefix ][ local_index ][ random ][ rollable ]
+///      upstream          caller         allocator     allocator    miner
 /// ```
 ///
 /// - `upstream_prefix`: Bytes assigned by an upstream node
@@ -57,6 +67,7 @@ use crate::PAST_PREV_HASHES;
 ///   specific target size.
 /// - `local_index`: Per-channel dynamic bytes managed by the allocator; width
 ///   is derived from `max_channels` via [`bytes_needed`].
+/// - `random`: `random_len` per-allocation bytes derived from the seed.
 /// - `rollable`: Bytes left for downstream rolling (extended channels) or
 ///   zero-padded (standard channels).
 ///
@@ -92,6 +103,8 @@ pub struct ExtranonceAllocator {
     index_keys: (u64, u64),
     /// Number of indices derived from `index_keys` so far.
     derived_indices: u64,
+    /// Length of the `random` region.
+    random_len: u8,
     /// The current `prev_hash` and the [`PAST_PREV_HASHES`] most recently left ones, oldest
     /// entry first. Returning to one of them does not move it.
     prev_hashes: Vec<TrackedPrevHash>,
@@ -118,6 +131,7 @@ impl core::fmt::Debug for ExtranonceAllocator {
             .field("upstream_prefix_len", &self.upstream_prefix_len())
             .field("local_prefix_len", &self.local_prefix_len())
             .field("local_index_len", &self.local_index_len())
+            .field("random_len", &self.random_len)
             .field("rollable_extranonce_size", &self.rollable_extranonce_size())
             .field("total_extranonce_len", &self.total_extranonce_len)
             .field("max_channels", &self.max_channels())
@@ -141,6 +155,9 @@ impl ExtranonceAllocator {
     ///   width of the `local_index` region. See the
     ///   [Memory](#memory) section on [`ExtranonceAllocator`] for a reference
     ///   table.
+    /// - `random_len`: Number of bytes of each prefix that are derived from the seed for
+    ///   that allocation alone. Can be 0. See
+    ///   [Unpredictable prefixes](#unpredictable-prefixes).
     /// - `seed`: 16 bytes from a cryptographically secure random number
     ///   generator, drawn anew for this allocator. See
     ///   [Unpredictable prefixes](#unpredictable-prefixes).
@@ -148,6 +165,7 @@ impl ExtranonceAllocator {
         local_prefix_bytes: Vec<u8>,
         total_extranonce_len: u8,
         max_channels: u32,
+        random_len: u8,
         seed: [u8; 16],
     ) -> Result<Self, ExtranonceAllocatorError> {
         Self::validate_and_create(
@@ -155,6 +173,7 @@ impl ExtranonceAllocator {
             local_prefix_bytes,
             total_extranonce_len,
             max_channels,
+            random_len,
             seed,
         )
     }
@@ -180,6 +199,9 @@ impl ExtranonceAllocator {
     ///   `local_index` and the size of the internal bitmaps. See
     ///   the [Memory](#memory) section on [`ExtranonceAllocator`] for a
     ///   reference table.
+    /// - `random_len`: Number of bytes of each prefix that are derived from the seed for
+    ///   that allocation alone. Can be 0. See
+    ///   [Unpredictable prefixes](#unpredictable-prefixes).
     /// - `seed`: 16 bytes from a cryptographically secure random number
     ///   generator, drawn anew for this allocator. See
     ///   [Unpredictable prefixes](#unpredictable-prefixes).
@@ -188,6 +210,7 @@ impl ExtranonceAllocator {
         local_prefix_bytes: Vec<u8>,
         total_extranonce_len: u8,
         max_channels: u32,
+        random_len: u8,
         seed: [u8; 16],
     ) -> Result<Self, ExtranonceAllocatorError> {
         Self::validate_and_create(
@@ -195,6 +218,7 @@ impl ExtranonceAllocator {
             local_prefix_bytes,
             total_extranonce_len,
             max_channels,
+            random_len,
             seed,
         )
     }
@@ -206,7 +230,7 @@ impl ExtranonceAllocator {
     /// must be ≤ [`rollable_extranonce_size`](Self::rollable_extranonce_size).
     ///
     /// Returns a prefix of length [`full_prefix_len`](Self::full_prefix_len)
-    /// (= `upstream_prefix_len + local_prefix_len + local_index_len`).
+    /// (= `upstream_prefix_len + local_prefix_len + local_index_len + random_len`).
     ///
     /// # Lifecycle
     ///
@@ -364,7 +388,7 @@ impl ExtranonceAllocator {
     ///
     /// This operation is intended for handling `SetExtranoncePrefix` on a
     /// channel whose extranonce space is subdivided for downstream channels.
-    /// It preserves `local_prefix`, `local_index`, the allocation bitmap, and
+    /// It preserves `local_prefix`, `local_index`, `random_len`, the allocation bitmap, and
     /// [`rollable_extranonce_size`](Self::rollable_extranonce_size). As a
     /// consequence, [`total_extranonce_len`](Self::total_extranonce_len) grows
     /// or shrinks with the upstream prefix.
@@ -391,6 +415,7 @@ impl ExtranonceAllocator {
         let total_extranonce_len = upstream_prefix_bytes.len()
             + self.local_prefix_len() as usize
             + self.local_index_len() as usize
+            + self.random_len as usize
             + self.rollable_extranonce_size() as usize;
 
         if total_extranonce_len > MAX_EXTRANONCE_LEN as usize {
@@ -431,10 +456,16 @@ impl ExtranonceAllocator {
         bytes_needed(self.max_channels())
     }
 
+    /// Length of the `random` region (per-allocation bytes derived from the seed).
+    #[inline]
+    pub fn random_len(&self) -> u8 {
+        self.random_len
+    }
+
     /// Bytes available for downstream rolling (extended channels).
     ///
-    /// Equal to
-    /// `total_extranonce_len − upstream_prefix_len − local_prefix_len − local_index_len`.
+    /// Equal to `total_extranonce_len − upstream_prefix_len − local_prefix_len −
+    /// local_index_len − random_len`.
     /// Bounded by `total_extranonce_len` (≤ 32), hence `u8`.
     #[inline]
     pub fn rollable_extranonce_size(&self) -> u8 {
@@ -442,17 +473,21 @@ impl ExtranonceAllocator {
             - self.upstream_prefix_len()
             - self.local_prefix_len()
             - self.local_index_len()
+            - self.random_len
     }
 
     /// Length of the full prefix produced by this allocator:
-    /// `upstream_prefix_len + local_prefix_len + local_index_len`.
+    /// `upstream_prefix_len + local_prefix_len + local_index_len + random_len`.
     ///
     /// This is the length of every [`AllocatedExtranoncePrefix`] returned by
     /// [`allocate_extended`](Self::allocate_extended). Standard prefixes are
     /// longer by `rollable_extranonce_size` (zero-padded).
     #[inline]
     pub fn full_prefix_len(&self) -> u8 {
-        self.upstream_prefix_len() + self.local_prefix_len() + self.local_index_len()
+        self.upstream_prefix_len()
+            + self.local_prefix_len()
+            + self.local_index_len()
+            + self.random_len
     }
 
     /// Total extranonce length.
@@ -504,6 +539,7 @@ impl ExtranonceAllocator {
         local_prefix_bytes: Vec<u8>,
         total_extranonce_len: u8,
         max_channels: u32,
+        random_len: u8,
         seed: [u8; 16],
     ) -> Result<Self, ExtranonceAllocatorError> {
         if total_extranonce_len > MAX_EXTRANONCE_LEN {
@@ -514,7 +550,10 @@ impl ExtranonceAllocator {
         }
 
         let local_index_len = bytes_needed(max_channels) as usize;
-        let needed = upstream_prefix.len() + local_prefix_bytes.len() + local_index_len;
+        let needed = upstream_prefix.len()
+            + local_prefix_bytes.len()
+            + local_index_len
+            + random_len as usize;
         if needed > total_extranonce_len as usize {
             return Err(ExtranonceAllocatorError::PrefixExceedsTotalLength);
         }
@@ -533,6 +572,7 @@ impl ExtranonceAllocator {
                 u64::from_le_bytes(seed[8..].try_into().expect("8 bytes")),
             ),
             derived_indices: 0,
+            random_len,
             prev_hashes: Vec::new(),
             current_prev_hash: 0,
             prev_hash_changes: 0,
@@ -563,7 +603,7 @@ impl ExtranonceAllocator {
 
     /// Build the prefix bytes for an extended channel.
     ///
-    /// Layout: `[ upstream_prefix | local_prefix | local_index ]`
+    /// Layout: `[ upstream_prefix | local_prefix | local_index | random ]`
     fn build_extended_prefix(&self, local_index: usize) -> Vec<u8> {
         let mut prefix = Vec::with_capacity(self.full_prefix_len() as usize);
         prefix.extend_from_slice(&self.upstream_prefix);
@@ -572,6 +612,16 @@ impl ExtranonceAllocator {
             local_index,
             self.local_index_len() as usize,
         ));
+        // `derived_indices` differs for every allocation. With the block number it makes an
+        // input of 16 bytes, where the one an index is derived from has 8.
+        let mut input = [0; 16];
+        input[..8].copy_from_slice(&self.derived_indices.to_le_bytes());
+        let random = (0u64..).flat_map(|block| {
+            input[8..].copy_from_slice(&block.to_le_bytes());
+            siphash24::Hash::hash_to_u64_with_keys(self.index_keys.0, self.index_keys.1, &input)
+                .to_le_bytes()
+        });
+        prefix.extend(random.take(self.random_len as usize));
         prefix
     }
 
@@ -606,7 +656,8 @@ pub enum ExtranonceAllocatorError {
     ExceedsMaxLength,
     /// `max_channels` must be greater than zero.
     ZeroMaxChannels,
-    /// `upstream_prefix_len + local_prefix_len + local_index_len` exceeds `total_extranonce_len`.
+    /// `upstream_prefix_len + local_prefix_len + local_index_len + random_len` exceeds
+    /// `total_extranonce_len`.
     PrefixExceedsTotalLength,
     /// Every index is held by a prefix or reserved by a dropped one — no more capacity.
     CapacityExhausted,
@@ -624,7 +675,7 @@ impl core::fmt::Display for ExtranonceAllocatorError {
             Self::PrefixExceedsTotalLength => {
                 write!(
                     f,
-                    "upstream_prefix + local_prefix + local_index exceeds total_extranonce_len"
+                    "upstream_prefix + local_prefix + local_index + random exceeds total_extranonce_len"
                 )
             }
             Self::CapacityExhausted => {
@@ -649,7 +700,7 @@ mod tests {
     #[test]
     fn pool_basic_allocation() {
         // local_prefix(2) + local_index(2) = 4, rollable = 16
-        let mut alloc = ExtranonceAllocator::new(vec![0x00, 0x01], 20, 65_536, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(vec![0x00, 0x01], 20, 65_536, 0, [0; 16]).unwrap();
 
         assert_eq!(alloc.total_extranonce_len(), 20);
         assert_eq!(alloc.upstream_prefix_len(), 0);
@@ -681,6 +732,7 @@ mod tests {
             Vec::new(),
             20,
             65_536,
+            0,
             [0; 16],
         )
         .unwrap();
@@ -714,6 +766,7 @@ mod tests {
             local_prefix_bytes.clone(),
             20,
             256,
+            0,
             [0; 16],
         )
         .unwrap();
@@ -725,7 +778,7 @@ mod tests {
         assert_eq!(alloc.rollable_extranonce_size(), 4);
 
         let ext = alloc.allocate_extended(4).unwrap();
-        // Prefix bytes must be [upstream | local_prefix | local_index].
+        // Prefix bytes must be [upstream | local_prefix | local_index], with no random bytes.
         assert_eq!(ext.len(), 16);
         assert_eq!(&ext.as_bytes()[0..4], upstream_prefix.as_slice());
         assert_eq!(&ext.as_bytes()[4..15], local_prefix_bytes.as_slice());
@@ -734,7 +787,7 @@ mod tests {
     #[test]
     fn uniqueness() {
         // local_prefix(0) + local_index(1) = 1, rollable = 19
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 20, 256, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 20, 256, 0, [0; 16]).unwrap();
         let mut seen = HashSet::new();
         // Keep prefixes alive so they don't auto-release via Drop mid-test.
         let mut prefixes = Vec::with_capacity(256);
@@ -753,7 +806,7 @@ mod tests {
     #[test]
     fn exhaustion_and_reuse() {
         // local_index(1), rollable = 5
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 256, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 256, 0, [0; 16]).unwrap();
 
         let mut prefixes = Vec::new();
         for _ in 0..256 {
@@ -782,7 +835,7 @@ mod tests {
     #[test]
     fn dropped_prefix_is_reusable_only_once_released() {
         // local_index(1), rollable = 5 (max_channels = 4 -> 1 byte)
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, 0, [0; 16]).unwrap();
 
         let p0 = alloc.allocate_extended(5).unwrap();
         let p1 = alloc.allocate_extended(5).unwrap();
@@ -820,7 +873,7 @@ mod tests {
 
     // one channel on a full allocator: whether its dropped prefix can be allocated again
     fn full_allocator() -> (ExtranonceAllocator, AllocatedExtranoncePrefix) {
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 1, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 1, 0, [0; 16]).unwrap();
         let prefix = alloc.allocate_extended(5).unwrap();
         (alloc, prefix)
     }
@@ -899,7 +952,7 @@ mod tests {
     #[test]
     fn prefixes_dropped_under_different_prev_hashes_are_released_in_turn() {
         // local_index(1), rollable = 5
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, 0, [0; 16]).unwrap();
         let mut held: Vec<_> = (0..4)
             .map(|_| alloc.allocate_extended(5).unwrap())
             .collect();
@@ -931,14 +984,14 @@ mod tests {
     #[test]
     fn first_free_index_from_the_seeded_start_is_taken() {
         // local_index(1), rollable = 5
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 8, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 8, 0, [0; 16]).unwrap();
         let mut held: Vec<_> = (0..8)
             .map(|_| alloc.allocate_extended(5).unwrap())
             .collect();
 
         for _ in 0..16 {
             // where the next search starts: an empty allocator takes that index as it is
-            let mut empty = ExtranonceAllocator::new(Vec::new(), 6, 8, [0; 16]).unwrap();
+            let mut empty = ExtranonceAllocator::new(Vec::new(), 6, 8, 0, [0; 16]).unwrap();
             empty.derived_indices = alloc.derived_indices;
             let start = empty.find_free_index().unwrap() as u8;
 
@@ -957,7 +1010,7 @@ mod tests {
     #[test]
     fn indices_follow_the_seed_and_not_the_allocation_order() {
         let first_indices = |seed| {
-            let mut alloc = ExtranonceAllocator::new(Vec::new(), 8, 16_777_216, seed).unwrap();
+            let mut alloc = ExtranonceAllocator::new(Vec::new(), 8, 16_777_216, 0, seed).unwrap();
             let prefixes: Vec<_> = (0..8)
                 .map(|_| alloc.allocate_extended(5).unwrap())
                 .collect();
@@ -982,10 +1035,46 @@ mod tests {
     }
 
     #[test]
+    fn random_bytes_follow_the_seed_and_the_allocation() {
+        // one slot, so that every allocation gets index 0; 12 random bytes take more than one
+        // SipHash output
+        let random_of = |seed| {
+            let mut alloc =
+                ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 20, 1, 12, seed)
+                    .unwrap();
+            assert_eq!(alloc.random_len(), 12);
+            assert_eq!(alloc.full_prefix_len(), 15);
+            assert_eq!(alloc.rollable_extranonce_size(), 5);
+
+            let first = alloc.allocate_extended(5).unwrap().as_bytes().to_vec();
+            alloc.release_dropped_prefixes();
+            let second = alloc.allocate_standard().unwrap().as_bytes().to_vec();
+
+            assert_eq!(first[..3], [0xaa, 0xbb, 0]);
+            assert_eq!(second[..3], [0xaa, 0xbb, 0]);
+            assert_eq!(second[15..], [0; 5]);
+            assert_ne!(first[3..], second[3..15]);
+            assert_ne!(first[3..7], first[11..15]);
+
+            alloc.set_upstream_prefix(vec![0xcc, 0xdd]).unwrap();
+            assert_eq!(alloc.random_len(), 12);
+            assert_eq!(alloc.rollable_extranonce_size(), 5);
+            first
+        };
+        assert_ne!(random_of([0; 16]), random_of([1; 16]));
+
+        // the random bytes need room of their own
+        assert_eq!(
+            ExtranonceAllocator::new(vec![], 4, 256, 4, [0; 16]).unwrap_err(),
+            ExtranonceAllocatorError::PrefixExceedsTotalLength
+        );
+    }
+
+    #[test]
     fn prefix_drop_on_scope_exit_ends_allocation() {
         // Verify that a prefix dropping at end-of-scope (without an explicit
         // `drop` call) still ends its allocation.
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, 0, [0; 16]).unwrap();
         {
             let _p = alloc.allocate_extended(5).unwrap();
             assert_eq!(alloc.allocated_count(), 1);
@@ -998,7 +1087,7 @@ mod tests {
         // If the allocator is dropped first, the prefix's Drop upgrades a
         // dead `Weak` and is a silent no-op. This test exists primarily to
         // demonstrate that the pattern does not panic or UB.
-        let alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, [0; 16])
+        let alloc = ExtranonceAllocator::new(Vec::new(), 6, 4, 0, [0; 16])
             .unwrap()
             .allocate_extended(5)
             .unwrap();
@@ -1011,7 +1100,7 @@ mod tests {
     #[test]
     fn standard_prefix_includes_rollable_zeros() {
         // local_prefix(1) + local_index(1) = 2, rollable = 18 (zero-padded)
-        let mut alloc = ExtranonceAllocator::new(vec![0x01], 20, 256, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(vec![0x01], 20, 256, 0, [0; 16]).unwrap();
 
         let std = alloc.allocate_standard().unwrap();
         assert_eq!(std.len(), 20);
@@ -1021,7 +1110,7 @@ mod tests {
     #[test]
     fn invalid_rollable_size() {
         // local_index(1), rollable = 19
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 20, 256, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 20, 256, 0, [0; 16]).unwrap();
         let err = alloc.allocate_extended(20).unwrap_err();
         assert_eq!(err, ExtranonceAllocatorError::InvalidRollableSize);
     }
@@ -1029,31 +1118,31 @@ mod tests {
     #[test]
     fn validation_errors() {
         assert_eq!(
-            ExtranonceAllocator::new(Vec::new(), 33, 256, [0; 16]).unwrap_err(),
+            ExtranonceAllocator::new(Vec::new(), 33, 256, 0, [0; 16]).unwrap_err(),
             ExtranonceAllocatorError::ExceedsMaxLength
         );
 
         assert_eq!(
-            ExtranonceAllocator::new(Vec::new(), 20, 0, [0; 16]).unwrap_err(),
+            ExtranonceAllocator::new(Vec::new(), 20, 0, 0, [0; 16]).unwrap_err(),
             ExtranonceAllocatorError::ZeroMaxChannels
         );
 
         // local_prefix(2) + local_index(1) = 3, but total = 2
         assert_eq!(
-            ExtranonceAllocator::new(vec![0x01, 0x02], 2, 256, [0; 16]).unwrap_err(),
+            ExtranonceAllocator::new(vec![0x01, 0x02], 2, 256, 0, [0; 16]).unwrap_err(),
             ExtranonceAllocatorError::PrefixExceedsTotalLength
         );
 
         // upstream(20) + local_index(1) = 21 > total(20)
         assert_eq!(
-            ExtranonceAllocator::from_upstream_prefix(vec![0; 20], Vec::new(), 20, 256, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0; 20], Vec::new(), 20, 256, 0, [0; 16])
                 .unwrap_err(),
             ExtranonceAllocatorError::PrefixExceedsTotalLength
         );
 
         // upstream(4) + local_prefix(16) + local_index(1) = 21 > total(20)
         assert_eq!(
-            ExtranonceAllocator::from_upstream_prefix(vec![0; 4], vec![0; 16], 20, 256, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0; 4], vec![0; 16], 20, 256, 0, [0; 16])
                 .unwrap_err(),
             ExtranonceAllocatorError::PrefixExceedsTotalLength
         );
@@ -1062,7 +1151,7 @@ mod tests {
     #[test]
     fn no_overlap_standard_and_extended() {
         // local_index(1), rollable = 7
-        let mut alloc = ExtranonceAllocator::new(Vec::new(), 8, 256, [0; 16]).unwrap();
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 8, 256, 0, [0; 16]).unwrap();
 
         let ext = alloc.allocate_extended(7).unwrap();
         let std = alloc.allocate_standard().unwrap();
@@ -1074,7 +1163,7 @@ mod tests {
     fn upstream_prefix_update_preserves_layout_and_allocations() {
         // upstream(1) + local_prefix(1) + local_index(1) + rollable(3) = 6
         let mut alloc =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 256, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 6, 256, 0, [0; 16])
                 .unwrap();
         let mut first: ExtranoncePrefix = alloc.allocate_extended(3).unwrap().into();
         let mut second: ExtranoncePrefix = alloc.allocate_extended(3).unwrap().into();
@@ -1111,7 +1200,7 @@ mod tests {
     fn invalid_upstream_prefix_update_leaves_allocator_unchanged() {
         // upstream(1) + local_prefix(1) + local_index(1) + rollable(29) = 32
         let mut alloc =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 32, 256, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 32, 256, 0, [0; 16])
                 .unwrap();
 
         assert_eq!(
