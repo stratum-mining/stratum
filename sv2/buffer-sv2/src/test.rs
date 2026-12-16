@@ -968,6 +968,24 @@ fn a_repeated_or_partly_used_reservation_counts_only_committed_bytes() {
 }
 
 #[test]
+fn short_frames_do_not_keep_a_large_reservation() {
+    let mut memory = crate::BufferFromSystemMemory::new(0);
+    memory.reserve(64 * 1024)[..32].fill(1);
+    memory.commit(32);
+    let first = memory.get_data_owned();
+
+    memory.reserve(32).fill(2);
+    memory.commit(32);
+    let next = memory.get_data_owned();
+
+    assert_eq!(first, [1; 32]);
+    assert_eq!(next, [2; 32]);
+    for frame in [first, next] {
+        assert!(frame.capacity() <= 2 * frame.len());
+    }
+}
+
+#[test]
 #[should_panic]
 fn committing_more_than_the_pool_reserved_panics() {
     let mut pool = Pool::new(64);
