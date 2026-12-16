@@ -36,8 +36,12 @@ pub enum TlvError {
         actual: usize,
     },
 
-    /// The frame carries more TLV fields of one negotiated extension than an extension can
+    /// More than 256 TLV fields of one extension, the number of field types an extension can
     /// define.
+    ///
+    /// [`crate::TlvList::from_slice`] returns this when building a list.
+    /// [`crate::TlvList::for_extensions`] returns it when reading a frame, counting only
+    /// negotiated extensions.
     TooManyFields,
 }
 
@@ -70,7 +74,7 @@ impl fmt::Display for TlvError {
             ),
             TlvError::TooManyFields => write!(
                 f,
-                "Frame carries more TLV fields of one extension than an extension can define"
+                "TLV list holds more fields of one extension than an extension can define"
             ),
         }
     }
