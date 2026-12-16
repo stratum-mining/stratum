@@ -142,6 +142,16 @@ Whenever submitting a PR that modifies some crate, it's up to the contributor to
 
 Factors 1 and 2 are partially enforced via CI (but enforcement via PR review is still encouraged):
 - `cargo semver-checks` fails when the public API of a crate changed more than its version bump allows. On `main` the baseline is the newest release tag; on a release branch it is the latest version published on crates.io.
+
+  With Rust 1.85.0 and `cargo-semver-checks` 0.37.0 installed, run the same checks as CI from the repository root.
+
+  ```sh
+  git fetch --tags
+  RUSTUP_TOOLCHAIN=1.85.0 ./scripts/check-semver.sh
+  ```
+
+  The script defaults to `main`. For a backport, append the target branch (e.g. `release/v1.13.0`) to the command.
+
 - `scripts/check-version-bumps.sh` fails when a crate has changes on the PR while its version is not above the highest version ever published on crates.io. On `main`, a version carried by a release tag counts as published too. Run `./scripts/check-version-bumps.sh origin/main` locally to check your branch before opening a PR, after fetching the release tags.
 
 Factor 3 must be fully enforced via PR reviews.
