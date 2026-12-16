@@ -81,9 +81,16 @@ pub use crate::codec::{
 use alloc::vec::Vec;
 
 /// Converts the provided SV2 data type to a byte vector based on the SV2 encoding format.
+///
+/// Returns [`Error::WriteError`] if a buffer of `src.get_size()` bytes cannot be allocated.
 #[allow(clippy::wrong_self_convention)]
 pub fn to_bytes<T: Encodable + GetSize>(src: T) -> Result<Vec<u8>, Error> {
-    let mut result = vec![0_u8; src.get_size()];
+    let size = src.get_size();
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(size)
+        .map_err(|_| Error::WriteError(size, 0))?;
+    result.resize(size, 0);
     src.to_bytes(&mut result)?;
     Ok(result)
 }
@@ -193,6 +200,9 @@ pub enum Error {
 
     /// Occurs when an unexpected size mismatch arises during a write operation, specifying
     /// expected and actual sizes.
+    ///
+    /// [`to_bytes`] also returns it when the expected size cannot be allocated, with an actual
+    /// size of 0.
     WriteError(usize, usize),
 
     /// Indicates an invalid `u24` representation.
