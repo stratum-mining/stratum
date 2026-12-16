@@ -21,10 +21,10 @@ pub use subscribe::{ExtranonceSubscribe, Subscribe, SubscribeResult};
 pub use suggest_difficulty::SuggestDifficulty;
 
 use crate::{
-    error::{DecodeError, DecodeErrorKind, Error},
-    json_rpc::{self, decode_value, Id, Message, Method, RpcError},
+    error::{DecodeError, DecodeErrorKind, Error, ParamError},
+    json_rpc::{self, Id, Message, Method, RpcError},
 };
-use serde::de::DeserializeOwned;
+use serde::de::Error as _;
 use serde_json::Value;
 use std::convert::TryFrom;
 
@@ -56,26 +56,20 @@ impl<R> Response<R> {
             result: Err(error),
         }
     }
-}
 
-impl<R: DeserializeOwned> Response<R> {
-    /// Types the reply to the `method` request with this ID. A malformed result keeps both, so
-    /// the caller can tell which request failed.
-    fn decode(id: Id, method: &Method, result: &Result<Value, RpcError>) -> Result<Self, Error> {
+    fn decode(
+        id: &Id,
+        result: &Result<Value, RpcError>,
+        from_value: impl FnOnce(&Value) -> Result<R, ParamError>,
+    ) -> Result<Self, ParamError> {
         let result = match result {
-            Ok(value) => match decode_value(value) {
-                Ok(result) => Ok(result),
-                Err(error) => {
-                    return Err(Error::InvalidResult {
-                        id,
-                        method: method.clone(),
-                        error,
-                    })
-                }
-            },
+            Ok(value) => Ok(from_value(value)?),
             Err(error) => Err(error.clone()),
         };
-        Ok(Response { id, result })
+        Ok(Response {
+            id: id.clone(),
+            result,
+        })
     }
 }
 
@@ -237,23 +231,40 @@ impl ServerToClient {
         response: &json_rpc::RpcResponse,
         method: &Method,
     ) -> Result<Option<Self>, Error> {
-        let Some(id) = response.id.clone() else {
+        let json_rpc::RpcResponse {
+            id: Some(id),
+            result,
+        } = response
+        else {
             return Ok(None);
         };
-        let result = &response.result;
-        Ok(Some(match method {
-            Method::Configure => ServerToClient::Configure(Response::decode(id, method, result)?),
-            Method::Subscribe => ServerToClient::Subscribe(Response::decode(id, method, result)?),
-            Method::Authorize => ServerToClient::Authorize(Response::decode(id, method, result)?),
-            Method::Submit => ServerToClient::Submit(Response::decode(id, method, result)?),
+        let boolean = |value: &Value| {
+            value
+                .as_bool()
+                .ok_or(ParamError::new("result", "not a boolean"))
+        };
+        let message = match method {
+            Method::Configure => Response::decode(id, result, ConfigureResult::from_value)
+                .map(ServerToClient::Configure),
+            Method::Subscribe => Response::decode(id, result, SubscribeResult::from_value)
+                .map(ServerToClient::Subscribe),
+            Method::Authorize => {
+                Response::decode(id, result, boolean).map(ServerToClient::Authorize)
+            }
+            Method::Submit => Response::decode(id, result, boolean).map(ServerToClient::Submit),
             Method::ExtranonceSubscribe => {
-                ServerToClient::ExtranonceSubscribe(Response::decode(id, method, result)?)
+                Response::decode(id, result, boolean).map(ServerToClient::ExtranonceSubscribe)
             }
             Method::SuggestDifficulty => {
-                ServerToClient::SuggestDifficulty(Response::decode(id, method, result)?)
+                Response::decode(id, result, boolean).map(ServerToClient::SuggestDifficulty)
             }
             _ => return Ok(None),
-        }))
+        };
+        message.map(Some).map_err(|error| Error::InvalidResult {
+            id: id.clone(),
+            method: method.clone(),
+            error: serde_json::Error::custom(error),
+        })
     }
 }
 

@@ -35,11 +35,14 @@ use v1::{
 ///
 /// # Returns
 /// * `Ok(Notify)` - The constructed SV1 mining.notify message.
-/// * `Err(StratumTranslationError)` - If BIP141 stripping or serialization fails.
+/// * `Err(StratumTranslationError)` - If BIP141 stripping or serialization fails, or the merkle path
+///   is too long.
 ///
 /// # Errors
 /// * `FailedToTryToStripBip141` - When BIP141 data stripping fails
 /// * `FailedToSerializeToB064K` - When serializing stripped data to B064K format fails
+/// * `MerklePathTooLong` - When the merkle path has more than [`Notify::MAX_MERKLE_BRANCH_LEN`]
+///   entries
 pub fn build_sv1_notify_from_sv2(
     new_prev_hash: SetNewPrevHashOwned,
     mut new_job: NewExtendedMiningJobOwned,
@@ -64,6 +67,11 @@ pub fn build_sv1_notify_from_sv2(
     let coinbase1 = new_job.coinbase_tx_prefix.into_bytes().into();
     let coinbase2 = new_job.coinbase_tx_suffix.into_bytes().into();
     let merkle_path = new_job.merkle_path.into_inner();
+    if merkle_path.len() > Notify::MAX_MERKLE_BRANCH_LEN {
+        return Err(StratumTranslationError::MerklePathTooLong(
+            merkle_path.len(),
+        ));
+    }
     let merkle_branch: Vec<MerkleNode> = merkle_path.into_iter().map(MerkleNode).collect();
     let version = HexU32Be(new_job.version);
     let nbits = HexU32Be(new_prev_hash.nbits);
@@ -581,5 +589,46 @@ mod tests {
         // Verify coinbase prefix and suffix are properly set
         assert!(!notify.coinbase1.is_empty());
         assert!(!notify.coinbase2.is_empty());
+    }
+
+    #[test]
+    fn test_build_sv1_notify_from_sv2_limits_merkle_path() {
+        for (len, accepted) in [(32, true), (33, false), (255, false)] {
+            let new_prev = SetNewPrevHash {
+                channel_id: 1,
+                job_id: 1,
+                prev_hash: [0; 32].into(),
+                ntime_start: 0,
+                nbits: 0,
+            };
+            let job = NewExtendedMiningJob {
+                channel_id: 1,
+                job_id: 1,
+                version: 0x20000000,
+                version_rolling_allowed: true,
+                merkle_path: Seq0255::new(vec![U256::from([3; 32]); len]).unwrap(),
+                ntime_start: Sv2Option::new(None),
+                coinbase_tx_prefix: vec![0; 50].try_into().unwrap(),
+                coinbase_tx_suffix: vec![0; 50].try_into().unwrap(),
+            };
+
+            match build_sv1_notify_from_sv2(new_prev, job, true) {
+                Ok(notify) => {
+                    assert!(accepted, "{len}");
+                    let line = serde_json::to_string(&json_rpc::Message::from(notify)).unwrap();
+                    let json_rpc::Message::Request(request) =
+                        json_rpc::Message::decode(&line).unwrap()
+                    else {
+                        panic!("not a request: {line}");
+                    };
+                    v1::ServerToClient::try_from(request).expect("sv1_api accepts the notify");
+                }
+                Err(StratumTranslationError::MerklePathTooLong(got)) => {
+                    assert!(!accepted, "{len}");
+                    assert_eq!(got, len);
+                }
+                Err(e) => panic!("{len}: {e:?}"),
+            }
+        }
     }
 }

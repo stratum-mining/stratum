@@ -357,7 +357,7 @@ impl ConfigureResult {
     /// [`VERSION_ROLLING_MASK`], so a client never rolls reserved bits. BIP 310 gives the result
     /// no `version-rolling.min-bit-count`, so one is ignored. Any other code that is refused is
     /// kept in [`ConfigureResult::unsupported`].
-    fn from_value(result: &Value) -> Result<Self, ParamError> {
+    pub(super) fn from_value(result: &Value) -> Result<Self, ParamError> {
         let values = result
             .as_object()
             .ok_or(ParamError::new("result", "not an object"))?;
@@ -376,6 +376,9 @@ impl ConfigureResult {
             (None, None) => None,
             _ => return Err(ParamError::new("version-rolling", "incomplete")),
         };
+        let minimum_difficulty = extension_result(values, "minimum-difficulty")?;
+        let subscribe_extranonce = extension_result(values, "subscribe-extranonce")?;
+        let info = extension_result(values, "info")?;
         let unsupported = values
             .iter()
             .filter(|(code, value)| {
@@ -388,9 +391,9 @@ impl ConfigureResult {
             .collect();
         Ok(ConfigureResult {
             version_rolling,
-            minimum_difficulty: extension_result(values, "minimum-difficulty")?,
-            subscribe_extranonce: extension_result(values, "subscribe-extranonce")?,
-            info: extension_result(values, "info")?,
+            minimum_difficulty,
+            subscribe_extranonce,
+            info,
             unsupported,
         })
     }

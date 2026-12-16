@@ -6,10 +6,12 @@ pub enum StratumTranslationError {
     InvalidJobId,
     IncompatibleVersionRollingMask,
     InvalidExtranonceLength,
-    InvalidUserIdentity(String),
+    InvalidUserIdentity,
     // SV2 -> SV1
     FailedToTryToStripBip141(StripBip141Error),
     FailedToSerializeToB064K,
+    /// The merkle path has this many entries, more than a `mining.notify` can carry.
+    MerklePathTooLong(usize),
     InvalidSv1Difficulty(f64),
     InvalidSv1IntegerPowerOfTwoRoundingThreshold(f64),
     Sv1DifficultyOverflow(f64),

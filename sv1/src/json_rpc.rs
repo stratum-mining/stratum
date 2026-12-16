@@ -5,7 +5,7 @@
 
 use crate::error::{DecodeError, DecodeErrorKind};
 use serde::{
-    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+    de::{self, IgnoredAny, MapAccess, Visitor},
     ser::SerializeMap,
     Deserialize, Deserializer, Serialize, Serializer,
 };
@@ -89,7 +89,19 @@ impl Message {
         Message::request(None, method, Value::Array(params))
     }
 
+    /// Decodes one line.
+    ///
+    /// A line whose values would take far more memory than its text is refused with
+    /// [`DecodeErrorKind::TooDense`]. A decoded message holds at most about 4 KiB plus five times
+    /// the length of its line, so a short line can still hold many times its length, and a caller
+    /// that queues messages should bound the queue.
+    ///
+    /// Deserializing a [`Message`] with serde, such as through `serde_json::from_str`, skips this
+    /// check.
     pub fn decode(line: &str) -> Result<Message, DecodeError> {
+        if tree_size(line) > 4 * line.len() + 4096 {
+            return Err(DecodeError::new(DecodeErrorKind::TooDense));
+        }
         let raw: RawEnvelope =
             serde_json::from_str(line).map_err(|e| DecodeError::new(DecodeErrorKind::Json(e)))?;
         raw.classify()
@@ -118,22 +130,25 @@ impl RpcResponse {
     }
 }
 
-/// The longest message kept from a result that does not have the expected shape.
-const MAX_RESULT_ERROR_LEN: usize = 128;
-
-/// Decodes `value` as `T`.
-///
-/// serde_json quotes a mismatched string in its error, so the message is cut to keep the error
-/// small whatever the size of the value.
-pub(crate) fn decode_value<T: DeserializeOwned>(value: &Value) -> Result<T, serde_json::Error> {
-    T::deserialize(value).map_err(|error| {
-        let message: String = error
-            .to_string()
-            .chars()
-            .take(MAX_RESULT_ERROR_LEN)
-            .collect();
-        de::Error::custom(message)
-    })
+/// An upper estimate of the bytes the [`Value`] trees of `line` take, without their strings.
+fn tree_size(line: &str) -> usize {
+    let mut size = 0;
+    let mut bytes = line.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'{' => size += 640, // a whole B-tree node
+            b'[' => size += 128, // room for four values
+            b',' | b':' => size += 64,
+            // Skips to the closing quote, stepping over escaped characters.
+            b'"' => {
+                while bytes.find(|b| matches!(b, b'"' | b'\\')) == Some(b'\\') {
+                    bytes.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    size
 }
 
 impl Method {
@@ -264,34 +279,35 @@ impl Serialize for RpcError {
     }
 }
 
+impl RpcError {
+    fn from_value(value: Value) -> Option<Self> {
+        let (code, message, data) = match value {
+            Value::Array(elements) if matches!(elements.len(), 2 | 3) => {
+                let mut elements = elements.into_iter();
+                (elements.next()?, elements.next()?, elements.next())
+            }
+            Value::Object(mut members) => (
+                members.remove("code")?,
+                members.remove("message")?,
+                members.remove("data"),
+            ),
+            _ => return None,
+        };
+        let Value::String(message) = message else {
+            return None;
+        };
+        Some(RpcError {
+            code: code.as_i64()?.try_into().ok()?,
+            message,
+            data: data.filter(|data| !data.is_null()),
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for RpcError {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum RpcErrorWire {
-            Legacy((i32, String, Option<Value>)),
-            LegacyWithoutData((i32, String)),
-            Object {
-                code: i32,
-                message: String,
-                data: Option<Value>,
-            },
-        }
-
-        let (code, message, data) = match RpcErrorWire::deserialize(deserializer)? {
-            RpcErrorWire::Legacy((code, message, data))
-            | RpcErrorWire::Object {
-                code,
-                message,
-                data,
-            } => (code, message, data),
-            RpcErrorWire::LegacyWithoutData((code, message)) => (code, message, None),
-        };
-        Ok(RpcError {
-            code,
-            message,
-            data,
-        })
+        RpcError::from_value(Value::deserialize(deserializer)?)
+            .ok_or_else(|| de::Error::custom("not an SV1 error"))
     }
 }
 
@@ -370,8 +386,8 @@ impl RawEnvelope {
             }
             None | Some(Value::Null) => {
                 let result = match self.error {
-                    Some(error) if !error.is_null() => Err(serde_json::from_value(error)
-                        .map_err(|_| invalid("error is not an SV1 error"))?),
+                    Some(error) if !error.is_null() => Err(RpcError::from_value(error)
+                        .ok_or_else(|| invalid("error is not an SV1 error"))?),
                     _ => Ok(self.result.ok_or_else(|| invalid("missing result"))?),
                 };
                 Ok(Message::Response(RpcResponse { id, result }))
@@ -693,6 +709,10 @@ mod tests {
             r#"{"id":1,"result":null,"error":[20.5,"Rejected"]}"#,
             r#"{"id":1,"result":null,"error":[20,42]}"#,
             r#"{"id":1,"result":null,"error":[20,42,null]}"#,
+            r#"{"id":1,"result":null,"error":[4294967296,"Rejected",null]}"#,
+            r#"{"id":1,"result":null,"error":"Rejected"}"#,
+            r#"{"id":1,"result":null,"error":{"code":20}}"#,
+            r#"{"id":1,"result":null,"error":{"code":"20","message":"Rejected"}}"#,
             r#"[{"id":1,"method":"mining.subscribe","params":[]}]"#,
             r#"{"id":1,"method":"mining.subscribe","params":[]"#,
         ] {
@@ -721,10 +741,42 @@ mod tests {
         assert!(format!("{error:?}").len() < 200);
         let error = serde_json::from_str::<Message>(&line).unwrap_err();
         assert!(error.to_string().len() < 200);
+    }
 
-        let error = decode_value::<bool>(&Value::String(long)).unwrap_err();
-        assert!(error.to_string().len() < 200);
-        assert!(format!("{error:?}").len() < 200);
+    #[test]
+    fn lines_denser_than_their_length_are_refused() {
+        for unit in [
+            r#"{"":{}}"#,
+            r#"{"":0}"#,
+            r#"{"":{"":{"":0}}}"#,
+            "[[]]",
+            "0",
+        ] {
+            let values = vec![unit; 5000].join(",");
+            for line in [
+                format!(r#"{{"id":1,"method":"mining.submit","params":[{values}]}}"#),
+                format!(r#"{{"id":1,"result":[{values}]}}"#),
+                format!(r#"{{"id":1,"error":[20,"Rejected",[{values}]]}}"#),
+            ] {
+                let error = reject(&line);
+                assert!(
+                    matches!(error.kind, DecodeErrorKind::TooDense),
+                    "{unit}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn punctuation_in_strings_is_not_counted() {
+        for text in [
+            r#"{"a":{"b":{"c":{"d":{"e":1}}}}}"#.to_string(),
+            r#"\"{[,:\\"#.repeat(1000),
+        ] {
+            let line = json!({"id": 1, "method": "mining.authorize", "params": ["w", text]});
+            assert_eq!(request(&line.to_string()).params, json!(["w", text]));
+        }
+        assert_eq!(tree_size(r#"["\\",0]"#), 128 + 64);
     }
 
     #[test]
