@@ -75,28 +75,32 @@ impl From<SubscribeResult> for Value {
 }
 
 impl SubscribeResult {
-    fn from_value(result: &Value) -> Result<Self, ParamError> {
+    pub(super) fn from_value(result: &Value) -> Result<Self, ParamError> {
         let Some([Value::Array(subscriptions), Value::String(extranonce1), Value::Number(size)]) =
             result.as_array().map(Vec::as_slice)
         else {
             return Err(ParamError::new("result", "unexpected subscribe result"));
         };
+        let extranonce1 = Extranonce::try_from(extranonce1.as_str())
+            .map_err(|_| ParamError::new("extranonce1", "not hex of at most 32 bytes"))?;
+        let extranonce2_size = extranonce2_size_param(size)?;
+        let is_pair = |subscription: &Value| {
+            matches!(
+                subscription.as_array().map(Vec::as_slice),
+                Some([Value::String(_), Value::String(_)])
+            )
+        };
+        if !subscriptions.iter().all(is_pair) {
+            return Err(ParamError::new("subscriptions", "not a pair of strings"));
+        }
         let subscriptions = subscriptions
             .iter()
-            .map(
-                |subscription| match subscription.as_array().map(Vec::as_slice) {
-                    Some([Value::String(method), Value::String(id)]) => {
-                        Ok((method.clone(), id.clone()))
-                    }
-                    _ => Err(ParamError::new("subscriptions", "not a pair of strings")),
-                },
-            )
-            .collect::<Result<_, _>>()?;
+            .filter_map(|pair| Some((pair[0].as_str()?.into(), pair[1].as_str()?.into())))
+            .collect();
         Ok(SubscribeResult {
             subscriptions,
-            extranonce1: Extranonce::try_from(extranonce1.as_str())
-                .map_err(|_| ParamError::new("extranonce1", "not hex of at most 32 bytes"))?,
-            extranonce2_size: extranonce2_size_param(size)?,
+            extranonce1,
+            extranonce2_size,
         })
     }
 }

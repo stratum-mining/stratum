@@ -5,7 +5,7 @@
 
 use crate::error::{DecodeError, DecodeErrorKind};
 use serde::{
-    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+    de::{self, IgnoredAny, MapAccess, Visitor},
     ser::SerializeMap,
     Deserialize, Deserializer, Serialize, Serializer,
 };
@@ -116,24 +116,6 @@ impl RpcResponse {
             result: Err(error),
         }
     }
-}
-
-/// The longest message kept from a result that does not have the expected shape.
-const MAX_RESULT_ERROR_LEN: usize = 128;
-
-/// Decodes `value` as `T`.
-///
-/// serde_json quotes a mismatched string in its error, so the message is cut to keep the error
-/// small whatever the size of the value.
-pub(crate) fn decode_value<T: DeserializeOwned>(value: &Value) -> Result<T, serde_json::Error> {
-    T::deserialize(value).map_err(|error| {
-        let message: String = error
-            .to_string()
-            .chars()
-            .take(MAX_RESULT_ERROR_LEN)
-            .collect();
-        de::Error::custom(message)
-    })
 }
 
 impl Method {
@@ -264,34 +246,35 @@ impl Serialize for RpcError {
     }
 }
 
+impl RpcError {
+    fn from_value(value: Value) -> Option<Self> {
+        let (code, message, data) = match value {
+            Value::Array(elements) if matches!(elements.len(), 2 | 3) => {
+                let mut elements = elements.into_iter();
+                (elements.next()?, elements.next()?, elements.next())
+            }
+            Value::Object(mut members) => (
+                members.remove("code")?,
+                members.remove("message")?,
+                members.remove("data"),
+            ),
+            _ => return None,
+        };
+        let Value::String(message) = message else {
+            return None;
+        };
+        Some(RpcError {
+            code: code.as_i64()?.try_into().ok()?,
+            message,
+            data: data.filter(|data| !data.is_null()),
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for RpcError {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum RpcErrorWire {
-            Legacy((i32, String, Option<Value>)),
-            LegacyWithoutData((i32, String)),
-            Object {
-                code: i32,
-                message: String,
-                data: Option<Value>,
-            },
-        }
-
-        let (code, message, data) = match RpcErrorWire::deserialize(deserializer)? {
-            RpcErrorWire::Legacy((code, message, data))
-            | RpcErrorWire::Object {
-                code,
-                message,
-                data,
-            } => (code, message, data),
-            RpcErrorWire::LegacyWithoutData((code, message)) => (code, message, None),
-        };
-        Ok(RpcError {
-            code,
-            message,
-            data,
-        })
+        RpcError::from_value(Value::deserialize(deserializer)?)
+            .ok_or_else(|| de::Error::custom("not an SV1 error"))
     }
 }
 
@@ -370,8 +353,8 @@ impl RawEnvelope {
             }
             None | Some(Value::Null) => {
                 let result = match self.error {
-                    Some(error) if !error.is_null() => Err(serde_json::from_value(error)
-                        .map_err(|_| invalid("error is not an SV1 error"))?),
+                    Some(error) if !error.is_null() => Err(RpcError::from_value(error)
+                        .ok_or_else(|| invalid("error is not an SV1 error"))?),
                     _ => Ok(self.result.ok_or_else(|| invalid("missing result"))?),
                 };
                 Ok(Message::Response(RpcResponse { id, result }))
@@ -693,6 +676,10 @@ mod tests {
             r#"{"id":1,"result":null,"error":[20.5,"Rejected"]}"#,
             r#"{"id":1,"result":null,"error":[20,42]}"#,
             r#"{"id":1,"result":null,"error":[20,42,null]}"#,
+            r#"{"id":1,"result":null,"error":[4294967296,"Rejected",null]}"#,
+            r#"{"id":1,"result":null,"error":"Rejected"}"#,
+            r#"{"id":1,"result":null,"error":{"code":20}}"#,
+            r#"{"id":1,"result":null,"error":{"code":"20","message":"Rejected"}}"#,
             r#"[{"id":1,"method":"mining.subscribe","params":[]}]"#,
             r#"{"id":1,"method":"mining.subscribe","params":[]"#,
         ] {
@@ -721,10 +708,6 @@ mod tests {
         assert!(format!("{error:?}").len() < 200);
         let error = serde_json::from_str::<Message>(&line).unwrap_err();
         assert!(error.to_string().len() < 200);
-
-        let error = decode_value::<bool>(&Value::String(long)).unwrap_err();
-        assert!(error.to_string().len() < 200);
-        assert!(format!("{error:?}").len() < 200);
     }
 
     #[test]

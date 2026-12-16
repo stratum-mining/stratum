@@ -1222,3 +1222,39 @@ fn typed_responses_encode_like_their_wire_form() {
         );
     }
 }
+
+#[test]
+fn malformed_result_errors_do_not_quote_the_result() {
+    let long = "z".repeat(60_000);
+    for (result, method, reason) in [
+        (json!(long), Method::Submit, "result: not a boolean"),
+        (
+            json!(long),
+            Method::Subscribe,
+            "result: unexpected subscribe result",
+        ),
+        (
+            json!([[[long, "1"]], "zz", 4]),
+            Method::Subscribe,
+            "extranonce1: not hex of at most 32 bytes",
+        ),
+        (
+            json!([[[long, "1"], 5], "08000002", 4]),
+            Method::Subscribe,
+            "subscriptions: not a pair of strings",
+        ),
+        (json!(long), Method::Configure, "result: not an object"),
+        (
+            json!({ long.as_str(): false, "info": 5 }),
+            Method::Configure,
+            "info: not a boolean or an error string",
+        ),
+    ] {
+        let line = json!({"id": 1, "result": result}).to_string();
+        let error = typed(&line, method.clone()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("malformed result for {method} request 1: {reason}")
+        );
+    }
+}
