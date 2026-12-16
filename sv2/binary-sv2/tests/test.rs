@@ -1051,6 +1051,11 @@ mod test_get_size_saturates {
         assert_eq!(message.get_size(), usize::MAX);
         assert_eq!(message.into_owned().get_size(), usize::MAX);
     }
+
+    #[test]
+    fn to_bytes_rejects_a_size_it_cannot_allocate() {
+        assert_eq!(to_bytes(Huge), Err(Error::WriteError(usize::MAX, 0)));
+    }
 }
 
 mod test_seq_decode_ast {
