@@ -35,10 +35,25 @@ impl<'a> TlvList<'a> {
     /// Creates a new TLV list from a slice of TLVs (building mode).
     ///
     /// Encodes the TLVs to raw bytes and stores them in an owned vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode error of a TLV, and [`TlvError::TooManyFields`] if `tlvs` holds more
+    /// than 256 fields of one extension, the number of field types an extension can define.
+    /// [`Self::for_extensions`] rejects a list of that shape when the extension is negotiated.
     pub fn from_slice(tlvs: &[Tlv]) -> Result<Self, TlvError> {
         let mut bytes = Vec::new();
+        let mut fields_per_extension = BTreeMap::new();
         for tlv in tlvs {
-            bytes.extend_from_slice(&tlv.encode()?);
+            let encoded = tlv.encode()?;
+            let fields = fields_per_extension
+                .entry(tlv.r#type.extension_type)
+                .or_insert(0);
+            if *fields == MAX_FIELDS_PER_EXTENSION {
+                return Err(TlvError::TooManyFields);
+            }
+            *fields += 1;
+            bytes.extend_from_slice(&encoded);
         }
         Ok(Self::Owned(bytes))
     }
@@ -271,6 +286,29 @@ mod tests {
         assert_eq!(tlvs.len(), 2);
         assert_eq!(tlvs[0], tlv1);
         assert_eq!(tlvs[1], tlv2);
+    }
+
+    #[test]
+    fn test_tlv_list_from_slice_bounds_the_fields_of_an_extension() {
+        let field = Tlv::new(0x0002, 0x01, vec![]).unwrap();
+        let other = Tlv::new(0x0003, 0x01, vec![]).unwrap();
+
+        // The bound is per extension, as it is in `for_extensions`: 256 fields of two
+        // extensions still builds.
+        let mut within_bound = vec![field.clone(); 256];
+        within_bound.extend(vec![other; 256]);
+        let list = TlvList::from_slice(&within_bound).unwrap();
+        assert_eq!(
+            list.iter().collect::<Result<Vec<_>, _>>().unwrap().len(),
+            512
+        );
+
+        // 257 fields of one extension is the list `for_extensions` rejects.
+        let too_many = vec![field; 257];
+        assert!(matches!(
+            TlvList::from_slice(&too_many),
+            Err(TlvError::TooManyFields)
+        ));
     }
 
     #[test]
