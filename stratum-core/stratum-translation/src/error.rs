@@ -6,7 +6,7 @@ pub enum StratumTranslationError {
     InvalidJobId,
     IncompatibleVersionRollingMask,
     InvalidExtranonceLength,
-    InvalidUserIdentity(String),
+    InvalidUserIdentity,
     // SV2 -> SV1
     FailedToTryToStripBip141(StripBip141Error),
     FailedToSerializeToB064K,

@@ -27,9 +27,8 @@ pub fn build_sv2_open_extended_mining_channel(
     Ok(OpenExtendedMiningChannelOwned {
         request_id,
         user_identity: user_identity
-            .clone()
             .try_into()
-            .map_err(|_| StratumTranslationError::InvalidUserIdentity(user_identity))?,
+            .map_err(|_| StratumTranslationError::InvalidUserIdentity)?,
         nominal_hash_rate,
         max_target: max_target.to_le_bytes().into(),
         min_extranonce_size,
@@ -192,7 +191,7 @@ mod tests {
             let res = build_sv2_open_extended_mining_channel(1, invalid_user, 1.0, max_target, 8);
             assert!(matches!(
                 res,
-                Err(StratumTranslationError::InvalidUserIdentity(_))
+                Err(StratumTranslationError::InvalidUserIdentity)
             ));
         }
     }
