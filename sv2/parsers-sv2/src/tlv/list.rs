@@ -130,20 +130,21 @@ impl<'a> TlvList<'a> {
             (message.extension_type() & 0x7fff) | ((message.channel_bit() as u16) << 15);
         let message_type = message.message_type();
 
-        // Serialize the base message
-        let mut payload = crate::binary_sv2::to_bytes(message).map_err(TlvError::EncodingError)?;
-
-        // Append TLV data directly from bytes
         let tlv_bytes: &[u8] = match self {
             TlvList::Bytes(data) => data,
             TlvList::Owned(bytes) => bytes.as_slice(),
         };
 
         // Reject frames whose payload does not fit the 24-bit length field.
-        let payload_len = payload.len() + tlv_bytes.len();
+        let payload_len = message.get_size().saturating_add(tlv_bytes.len());
         if payload_len > SV2_FRAME_MAX_PAYLOAD_SIZE {
             return Err(TlvError::FramePayloadTooLong(payload_len));
         }
+
+        // Serialize the base message
+        let mut payload = crate::binary_sv2::to_bytes(message).map_err(TlvError::EncodingError)?;
+
+        // Append TLV data directly from bytes
         payload.extend_from_slice(tlv_bytes);
 
         // Calculate payload length
