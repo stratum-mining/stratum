@@ -42,7 +42,9 @@ pub fn build_sv2_open_extended_mining_channel(
 /// * `submit` - Reference to the SV1 `mining.submit` message to convert.
 /// * `channel_id` - The SV2 channel ID associated with this share submission.
 /// * `sequence_number` - The SV2 sequence number for this share submission.
-/// * `job_version` - The SV2 job version (from the last job sent to the client).
+/// * `job_version` - The [`version`](v1::Notify::version) from the `mining.notify` message for the
+///   job identified by `submit.job_id`, before any version rolling. A miner can submit a share
+///   for an earlier job after receiving a newer one.
 /// * `version_rolling_mask` - Optional SV1 version rolling mask, used to compute the SV2 version
 ///   field.
 ///
