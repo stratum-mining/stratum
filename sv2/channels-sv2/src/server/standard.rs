@@ -38,6 +38,7 @@ use crate::{
     chain_tip::ChainTip,
     extranonce_manager::{AllocatedExtranoncePrefix, ExtranoncePrefix},
     server::{
+        debug_fmt::EntryCount,
         error::StandardChannelError,
         jobs::{
             extended::ExtendedJob,
@@ -68,6 +69,7 @@ use mining_sv2::{
     ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
 };
 use std::collections::HashMap;
+use std::fmt;
 use template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned as SetNewPrevHash};
 use tracing::{debug, warn};
 
@@ -87,7 +89,8 @@ use tracing::{debug, warn};
 /// - the channel's expected share per minute
 /// - the channel's job factory
 /// - the channel's chain tip
-#[derive(Debug)]
+///
+/// `Debug` reports how many jobs, share hashes and per-job targets the channel holds.
 pub struct StandardChannel {
     pub channel_id: u32,
     user_identity: String,
@@ -102,6 +105,26 @@ pub struct StandardChannel {
     job_store: JobStore<StandardJob>,
     job_factory: JobFactory,
     chain_tip: Option<ChainTip>,
+}
+
+impl fmt::Debug for StandardChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandardChannel")
+            .field("channel_id", &self.channel_id)
+            .field("user_identity", &self.user_identity)
+            .field("extranonce_prefix", &self.extranonce_prefix)
+            .field("requested_max_target", &self.requested_max_target)
+            .field("target", &self.target)
+            .field("job_id_to_target", &EntryCount(self.job_id_to_target.len()))
+            .field("nominal_hashrate", &self.nominal_hashrate)
+            .field("stable_hashrate", &self.stable_hashrate)
+            .field("share_accounting", &self.share_accounting)
+            .field("expected_share_per_minute", &self.expected_share_per_minute)
+            .field("job_store", &self.job_store)
+            .field("job_factory", &self.job_factory)
+            .field("chain_tip", &self.chain_tip)
+            .finish()
+    }
 }
 
 impl StandardChannel {

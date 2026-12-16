@@ -24,11 +24,15 @@
 use crate::{
     merkle_root::merkle_root_from_path,
     outputs::deserialize_template_outputs,
-    server::jobs::{error::StandardJobError, extended::ExtendedJob, Job, JobOrigin},
+    server::{
+        debug_fmt::{ByteSummary, CoinbaseOutputsSummary},
+        jobs::{error::StandardJobError, extended::ExtendedJob, Job, JobOrigin},
+    },
 };
 use binary_sv2::{Sv2OptionOwned, U256Owned};
 use bitcoin::transaction::TxOut;
 use mining_sv2::NewMiningJobOwned;
+use std::fmt;
 use template_distribution_sv2::NewTemplateOwned;
 
 /// Abstraction of a standard mining job with:
@@ -44,7 +48,10 @@ use template_distribution_sv2::NewTemplateOwned;
 /// witness) a found block needs, if any: the factory only adds it when the outputs include a
 /// witness commitment. For a [`PrebuiltJob`](super::PrebuiltJob), they are the bytes
 /// handed over, as given.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the coinbase outputs and the coinbase byte strings as their length and a
+/// short hex prefix. Every other field is printed in full.
+#[derive(Clone)]
 pub struct StandardJob {
     origin: JobOrigin,
     extranonce_prefix: Vec<u8>,
@@ -52,6 +59,22 @@ pub struct StandardJob {
     coinbase_tx_prefix: Vec<u8>,
     coinbase_tx_suffix: Vec<u8>,
     job_message: NewMiningJobOwned,
+}
+
+impl fmt::Debug for StandardJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandardJob")
+            .field("origin", &self.origin)
+            .field("extranonce_prefix", &self.extranonce_prefix)
+            .field(
+                "coinbase_outputs",
+                &CoinbaseOutputsSummary(&self.coinbase_outputs),
+            )
+            .field("coinbase_tx_prefix", &ByteSummary(&self.coinbase_tx_prefix))
+            .field("coinbase_tx_suffix", &ByteSummary(&self.coinbase_tx_suffix))
+            .field("job_message", &self.job_message)
+            .finish()
+    }
 }
 
 impl Job for StandardJob {
