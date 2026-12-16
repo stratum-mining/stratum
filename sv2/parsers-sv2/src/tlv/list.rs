@@ -169,7 +169,7 @@ mod tests {
         IsSv2Message, Mining, SubmitSharesStandard,
     };
     use alloc::vec;
-    use binary_sv2::Seq064K;
+    use binary_sv2::{EncodableField, Seq064K};
     use extensions_sv2::{
         RequestExtensions, EXTENSION_TYPE_EXTENSIONS_NEGOTIATION, MESSAGE_TYPE_REQUEST_EXTENSIONS,
     };
@@ -396,6 +396,42 @@ mod tests {
             list.build_frame_bytes_with_tlvs(message),
             Err(TlvError::FramePayloadTooLong(len))
                 if len == SV2_FRAME_MAX_PAYLOAD_SIZE + 1
+        ));
+    }
+
+    struct Huge;
+
+    impl GetSize for Huge {
+        fn get_size(&self) -> usize {
+            usize::MAX
+        }
+    }
+
+    impl From<Huge> for EncodableField<'_> {
+        fn from(_: Huge) -> Self {
+            unreachable!("an oversized message is rejected before it is encoded")
+        }
+    }
+
+    impl IsSv2Message for Huge {
+        fn message_type(&self) -> u8 {
+            0
+        }
+        fn channel_bit(&self) -> bool {
+            false
+        }
+        fn extension_type(&self) -> u16 {
+            0
+        }
+    }
+
+    #[test]
+    fn test_build_frame_bytes_with_tlvs_rejects_an_oversized_message_without_encoding_it() {
+        let list = TlvList::from_bytes(&[0u8; 5]);
+
+        assert!(matches!(
+            list.build_frame_bytes_with_tlvs(Huge),
+            Err(TlvError::FramePayloadTooLong(usize::MAX))
         ));
     }
 }
