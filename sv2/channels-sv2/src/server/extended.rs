@@ -46,6 +46,7 @@ use crate::{
     extranonce_manager::{AllocatedExtranoncePrefix, ExtranoncePrefix},
     merkle_root::merkle_root_from_path,
     server::{
+        debug_fmt::EntryCount,
         error::ExtendedChannelError,
         jobs::{
             extended::ExtendedJob,
@@ -76,6 +77,7 @@ use mining_sv2::{
     ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE, ERROR_CODE_VERSION_ROLLING_NOT_ALLOWED,
 };
 use std::collections::HashMap;
+use std::fmt;
 use template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned as SetNewPrevHashTdp};
 use tracing::debug;
 
@@ -99,7 +101,8 @@ use tracing::debug;
 /// - the channel's expected share per minute
 /// - the channel's [`JobFactory`]
 /// - the channel's [`ChainTip`]
-#[derive(Debug)]
+///
+/// `Debug` reports how many jobs, share hashes and per-job targets the channel holds.
 pub struct ExtendedChannel {
     channel_id: u32,
     user_identity: String,
@@ -116,6 +119,28 @@ pub struct ExtendedChannel {
     share_accounting: ShareAccounting,
     expected_share_per_minute: f32,
     chain_tip: Option<ChainTip>,
+}
+
+impl fmt::Debug for ExtendedChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtendedChannel")
+            .field("channel_id", &self.channel_id)
+            .field("user_identity", &self.user_identity)
+            .field("extranonce_prefix", &self.extranonce_prefix)
+            .field("rollable_extranonce_size", &self.rollable_extranonce_size)
+            .field("version_rolling_allowed", &self.version_rolling_allowed)
+            .field("requested_max_target", &self.requested_max_target)
+            .field("target", &self.target)
+            .field("job_id_to_target", &EntryCount(self.job_id_to_target.len()))
+            .field("nominal_hashrate", &self.nominal_hashrate)
+            .field("stable_hashrate", &self.stable_hashrate)
+            .field("job_store", &self.job_store)
+            .field("job_factory", &self.job_factory)
+            .field("share_accounting", &self.share_accounting)
+            .field("expected_share_per_minute", &self.expected_share_per_minute)
+            .field("chain_tip", &self.chain_tip)
+            .finish()
+    }
 }
 
 impl ExtendedChannel {

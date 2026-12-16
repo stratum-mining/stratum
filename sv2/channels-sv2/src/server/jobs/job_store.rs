@@ -11,6 +11,7 @@
 //!   channel while jobs created under them can still accept shares, so that their allocator slots
 //!   are not handed to another channel too early.
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 use super::Job;
 use crate::extranonce_manager::{prefix::RetiredExtranoncePrefixes, ExtranoncePrefix};
@@ -52,7 +53,8 @@ pub(crate) const MAX_PAST_JOBS: usize = 16;
 /// dropped namesake is validated against the live job, as the store cannot tell the two apart.
 /// A job installed or retiring under the ID of a past job replaces that one likewise: share
 /// validation resolves the active job first, so the namesake would never be reached.
-#[derive(Debug)]
+///
+/// `Debug` prints how many future, past and stale jobs are held, and the active job's id.
 pub(crate) struct JobStore<T: Job> {
     future_template_to_job_id: HashMap<u64, u32>,
     // Future job IDs ordered by receipt, oldest at the front and newest at the back.
@@ -74,6 +76,25 @@ pub(crate) struct JobStore<T: Job> {
     // Cap on `past_jobs` under the current chain tip. Nonzero by construction: channel
     // constructors resolve `None`/`Some(0)` to `MAX_PAST_JOBS` before reaching here.
     max_past_jobs: usize,
+}
+
+impl<T: Job> fmt::Debug for JobStore<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobStore")
+            .field("future_jobs", &self.future_jobs.len())
+            .field(
+                "active_job_id",
+                &self.active_job.as_ref().map(Job::get_job_id),
+            )
+            .field("past_jobs", &self.past_jobs.len())
+            .field("stale_jobs", &self.stale_jobs.len())
+            .field(
+                "retired_extranonce_prefixes",
+                &self.retired_extranonce_prefixes.len(),
+            )
+            .field("max_past_jobs", &self.max_past_jobs)
+            .finish()
+    }
 }
 
 impl<T: Job> JobStore<T> {
@@ -388,6 +409,7 @@ mod tests {
     use super::*;
     use crate::extranonce_manager::ExtranonceAllocator;
 
+    #[derive(Debug)]
     struct DummyJob {
         job_id: u32,
     }
@@ -843,5 +865,27 @@ mod tests {
         assert_eq!(store.get_active_job().unwrap().get_job_id(), 1);
         assert_eq!(store.past_job_order, VecDeque::from(vec![2, 3]));
         assert_eq!(store.past_jobs.len(), 2);
+    }
+
+    #[test]
+    fn debug_reports_job_counts() {
+        let cap = 1_000;
+        let mut store = JobStore::new(cap);
+        for job_id in 0..=cap as u32 {
+            store.add_active_job(DummyJob { job_id });
+        }
+
+        let formatted = format!("{store:?}");
+        assert!(
+            formatted.len() < 512,
+            "debug output is {} bytes",
+            formatted.len()
+        );
+        assert!(formatted.contains("past_jobs: 1000"), "{formatted}");
+        assert!(
+            formatted.contains("active_job_id: Some(1000)"),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("DummyJob"), "{formatted}");
     }
 }

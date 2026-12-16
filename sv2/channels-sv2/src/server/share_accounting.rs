@@ -19,9 +19,11 @@
 //! issue `SubmitShares.Success` or `SubmitShares.Error` messages. Not intended for use by mining
 //! clients.
 
+use super::debug_fmt::ByteSummary;
 use binary_sv2::U256Owned;
 use bitcoin::hashes::sha256d::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 /// The outcome of share validation, from the perspective of a Mining Server.
 ///
@@ -34,7 +36,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 ///   job this is `coinbase_tx_prefix || extranonce || coinbase_tx_suffix` as handed over, without
 ///   the BIP141 data a SegWit block needs; see
 ///   [`PrebuiltJob`](crate::server::jobs::PrebuiltJob).
-#[derive(Debug)]
+///
+/// `Debug` prints the `BlockFound` coinbase as its length and a short hex prefix. The share
+/// hash and template id are printed in full.
 pub enum ShareValidationResult {
     /// The share is valid and accepted.
     Valid(Hash),
@@ -46,6 +50,20 @@ pub enum ShareValidationResult {
     ///   `coinbase_tx_prefix || extranonce || coinbase_tx_suffix` as handed over, without the
     ///   BIP141 data a SegWit block needs; see [`PrebuiltJob`](crate::server::jobs::PrebuiltJob).
     BlockFound(Hash, Option<u64>, Vec<u8>),
+}
+
+impl fmt::Debug for ShareValidationResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Valid(share_hash) => f.debug_tuple("Valid").field(share_hash).finish(),
+            Self::BlockFound(share_hash, template_id, coinbase) => f
+                .debug_struct("BlockFound")
+                .field("share_hash", share_hash)
+                .field("template_id", template_id)
+                .field("coinbase", &ByteSummary(coinbase))
+                .finish(),
+        }
+    }
 }
 
 /// The error variants that can occur during share validation.
@@ -89,7 +107,10 @@ pub enum ShareValidationError {
 ///
 /// This struct manages per-channel share statistics, batch acknowledgment, duplicate detection,
 /// rejected-share accounting, and difficulty tracking. Only meant for usage on Mining Servers.
-#[derive(Clone, Debug)]
+///
+/// `Debug` prints how many share hashes are retained for the current and recent chain tips.
+/// Counters and the current `prev_hash` are printed in full.
+#[derive(Clone)]
 pub struct ShareAccounting {
     last_share_sequence_number: u32,
     shares_accepted: u32,
@@ -108,6 +129,43 @@ pub struct ShareAccounting {
     seen_shares_budget: usize,
     best_diff: f64,
     blocks_found: u32,
+}
+
+impl fmt::Debug for ShareAccounting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareAccounting")
+            .field(
+                "last_share_sequence_number",
+                &self.last_share_sequence_number,
+            )
+            .field("shares_accepted", &self.shares_accepted)
+            .field("rejected_shares", &self.rejected_shares)
+            .field("share_work_sum", &self.share_work_sum)
+            .field("last_batch_accepted", &self.last_batch_accepted)
+            .field("last_batch_work_sum", &self.last_batch_work_sum)
+            .field("batch_acknowledged", &self.batch_acknowledged)
+            .field("share_batch_size", &self.share_batch_size)
+            .field("seen_shares", &self.seen_shares.len())
+            .field("prev_hash", &self.prev_hash)
+            .field("past_seen_shares", &PastSeenShares(&self.past_seen_shares))
+            .field("seen_shares_budget", &self.seen_shares_budget)
+            .field("best_diff", &self.best_diff)
+            .field("blocks_found", &self.blocks_found)
+            .finish()
+    }
+}
+
+/// Each retained chain tip and how many share hashes it holds.
+struct PastSeenShares<'a>(&'a VecDeque<(U256Owned, HashSet<Hash>)>);
+
+impl fmt::Debug for PastSeenShares<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for (prev_hash, shares) in self.0 {
+            list.entry(&(prev_hash, shares.len()));
+        }
+        list.finish()
+    }
 }
 
 impl ShareAccounting {

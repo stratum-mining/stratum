@@ -1,11 +1,15 @@
 use super::Job;
 use crate::{
     outputs::deserialize_template_outputs,
-    server::jobs::{error::ExtendedJobError, JobOrigin},
+    server::{
+        debug_fmt::{ByteSummary, CoinbaseOutputsSummary},
+        jobs::{error::ExtendedJobError, JobOrigin},
+    },
 };
 use binary_sv2::{Seq0255Owned, Sv2OptionOwned, U256Owned};
 use bitcoin::transaction::TxOut;
 use mining_sv2::{NewExtendedMiningJobOwned, SetCustomMiningJobOwned};
+use std::fmt;
 use template_distribution_sv2::NewTemplateOwned;
 
 /// Abstraction of an extended mining job with:
@@ -27,7 +31,10 @@ use template_distribution_sv2::NewTemplateOwned;
 /// A [`PrebuiltJob`](super::PrebuiltJob) is the exception: the crate did not build its
 /// coinbase, so both are its bytes as given, see
 /// [`from_prebuilt_job`](Self::from_prebuilt_job).
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the coinbase outputs and the coinbase byte strings as their length and a
+/// short hex prefix. Every other field is printed in full.
+#[derive(Clone)]
 pub struct ExtendedJob {
     origin: JobOrigin,
     extranonce_prefix: Vec<u8>,
@@ -35,6 +42,28 @@ pub struct ExtendedJob {
     coinbase_tx_prefix_with_bip141: Vec<u8>,
     coinbase_tx_suffix_with_bip141: Vec<u8>,
     job_message: NewExtendedMiningJobOwned,
+}
+
+impl fmt::Debug for ExtendedJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtendedJob")
+            .field("origin", &self.origin)
+            .field("extranonce_prefix", &self.extranonce_prefix)
+            .field(
+                "coinbase_outputs",
+                &CoinbaseOutputsSummary(&self.coinbase_outputs),
+            )
+            .field(
+                "coinbase_tx_prefix_with_bip141",
+                &ByteSummary(&self.coinbase_tx_prefix_with_bip141),
+            )
+            .field(
+                "coinbase_tx_suffix_with_bip141",
+                &ByteSummary(&self.coinbase_tx_suffix_with_bip141),
+            )
+            .field("job_message", &self.job_message)
+            .finish()
+    }
 }
 
 impl Job for ExtendedJob {

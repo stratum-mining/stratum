@@ -64,6 +64,8 @@ use tracing::warn;
 /// - the group channel's past jobs
 /// - the group channel's stale jobs
 /// - the group channel's share validation state
+///
+/// `Debug` reports how many jobs the group holds.
 #[derive(Debug)]
 pub struct GroupChannel {
     group_channel_id: u32,
