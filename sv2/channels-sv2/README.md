@@ -19,12 +19,12 @@ cargo build --features no_std
 ## Prefix updates and allocation lifetime
 
 The allocator divides the extranonce into
-`[upstream_prefix | local_prefix | local_index | rollable]`.
-An extended channel's prefix contains the first three regions; a standard channel's
+`[upstream_prefix | local_prefix | local_index | random | rollable]`.
+An extended channel's prefix contains the first four regions; a standard channel's
 prefix also includes the fixed padding for the rollable region.
 
 An upstream-only update replaces `upstream_prefix` and preserves `local_prefix`,
-`local_index`, standard-channel padding, and the existing allocation bitmap slot.
+`local_index`, `random`, standard-channel padding, and the existing allocation bitmap slot.
 Update the allocator with `ExtranonceAllocator::set_upstream_prefix` and each live
 channel with `set_upstream_extranonce_prefix`. These are separate operations:
 the application must validate the complete transition before applying it and
@@ -46,8 +46,11 @@ Channels internally retain old prefix bytes with shared allocation ownership.
 Future, active and past jobs keep matching reservations alive; stale or evicted
 jobs do not. A slot is returned only when neither the current channel prefix
 nor any retained snapshot owns it. Dropping the channel releases its ownership
-of all these reservations. Snapshots do not keep a dropped allocator's bitmap
-alive.
+of all these reservations. The application reports every `prev_hash` its
+channels work on through `ExtranonceAllocator::set_prev_hash`, and a returned
+slot is allocated again only once the allocator no longer tracks any
+`prev_hash` its channel could have worked on, so that a prefix never serves two
+channels on one `prev_hash`. Snapshots do not keep a dropped allocator's bitmap alive.
 
 Repeated snapshots of the same allocation and bytes are deduplicated. Distinct
 allocations with identical bytes remain independently reserved. The existing job

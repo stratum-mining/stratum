@@ -79,6 +79,11 @@ pub const WORST_CASE_TIP_MINUTES: u64 = 600;
 /// client can take a channel through enough tips to have the first one forgotten, then back to
 /// it.
 ///
+/// An [`ExtranonceAllocator`](extranonce_manager::ExtranonceAllocator) tracks as many
+/// `prev_hash`es, but one set of them for all the channels it allocates prefixes for, so
+/// checking each channel on its own is not enough for it: see
+/// [`set_prev_hash`](extranonce_manager::ExtranonceAllocator::set_prev_hash).
+///
 /// The count bounds tips, not hashes: on a server channel all retained hashes share the one
 /// budget derived by [`seen_shares_budget`], and on a client channel the one queue of
 /// `client::MAX_SEEN_SHARES`, so raising it does not raise the most hashes a channel can hold.

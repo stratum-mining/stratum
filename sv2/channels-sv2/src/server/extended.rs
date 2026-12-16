@@ -2485,7 +2485,8 @@ mod tests {
     #[test]
     fn test_set_upstream_extranonce_prefix_preserves_allocation_transactionally() {
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 5, 256).unwrap();
+            ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 5, 256, 0, [0; 16])
+                .unwrap();
         let allocated_prefix = allocator.allocate_extended(2).unwrap();
         let old_suffix = allocated_prefix.as_bytes()[1..].to_vec();
         let mut channel = ExtendedChannel::new(
@@ -2681,7 +2682,8 @@ mod tests {
         let min_rollable_size = 8;
 
         let mut allocator =
-            ExtranonceAllocator::new(vec![], total_extranonce_len, max_channels).unwrap();
+            ExtranonceAllocator::new(vec![], total_extranonce_len, max_channels, 0, [0; 16])
+                .unwrap();
 
         let prefix_1 = allocator.allocate_extended(min_rollable_size).unwrap();
         let prefix_2 = allocator.allocate_extended(min_rollable_size).unwrap();
@@ -2771,8 +2773,15 @@ mod tests {
     #[test]
     fn test_mixed_prefix_updates_reserve_slot_until_jobs_go_stale() {
         for future in [false, true] {
-            let mut allocator =
-                ExtranonceAllocator::from_upstream_prefix(vec![0xaa], vec![0xbb], 32, 2).unwrap();
+            let mut allocator = ExtranonceAllocator::from_upstream_prefix(
+                vec![0xaa],
+                vec![0xbb],
+                32,
+                2,
+                0,
+                [0; 16],
+            )
+            .unwrap();
             let prefix = allocator.allocate_extended(8).unwrap();
             let (mut channel, old_bytes, job_id) = extended_channel_with_live_job(prefix, future);
 
@@ -2826,6 +2835,7 @@ mod tests {
                 .unwrap();
             assert!(channel.get_active_job().is_none());
             assert_eq!(allocator.allocated_count(), 1);
+            allocator.release_dropped_prefixes();
             let reused = allocator.allocate_extended(8).unwrap();
             assert_eq!(reused.as_bytes(), old_bytes);
             drop(reused);
@@ -2894,6 +2904,7 @@ mod tests {
 
         // so its prefix was released back to the allocator
         assert_eq!(allocator.allocated_count(), 1);
+        allocator.release_dropped_prefixes();
         assert!(allocator.allocate_extended(8).is_ok());
     }
 
@@ -2948,6 +2959,7 @@ mod tests {
         // the evicted job was the last reference to the rotated-out prefix, so its slot is
         // free again
         assert_eq!(allocator.allocated_count(), 1);
+        allocator.release_dropped_prefixes();
         assert!(allocator.allocate_extended(8).is_ok());
     }
 
@@ -3541,7 +3553,8 @@ mod tests {
         let min_rollable_size = 8;
 
         let mut allocator =
-            ExtranonceAllocator::new(vec![], total_extranonce_len, max_channels).unwrap();
+            ExtranonceAllocator::new(vec![], total_extranonce_len, max_channels, 0, [0; 16])
+                .unwrap();
 
         let prefix_1 = allocator.allocate_extended(min_rollable_size).unwrap();
         let prefix_2 = allocator.allocate_extended(min_rollable_size).unwrap();
