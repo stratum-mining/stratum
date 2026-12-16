@@ -8,6 +8,7 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 use sv1_api::{
+    error::{DecodeError, DecodeErrorKind},
     json_rpc::{RpcRequest, RpcResponse},
     utils::{HexU32Be, VERSION_ROLLING_MASK},
     ClientToServer, Id, Message, Method, RpcError, ServerToClient,
@@ -71,8 +72,15 @@ impl From<FuzzInput> for Message {
 
 fn round_trip(message: Message) {
     let line = serde_json::to_string(&message).expect("messages always serialize");
-    let decoded = Message::decode(&line).expect("serialized messages always decode");
-    assert_eq!(decoded, message);
+    match Message::decode(&line) {
+        Ok(decoded) => assert_eq!(decoded, message),
+        // Arbitrary JSON may hold too many values for its length.
+        Err(DecodeError {
+            kind: DecodeErrorKind::TooDense,
+            ..
+        }) => {}
+        Err(e) => panic!("serialized messages always decode: {e}"),
+    }
 }
 
 /// Formatted output carries no raw control character, whatever the peer sent.

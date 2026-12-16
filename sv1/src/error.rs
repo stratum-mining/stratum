@@ -81,6 +81,8 @@ pub enum DecodeErrorKind {
     /// The line is not JSON, not an object, or repeats a reserved member.
     Json(serde_json::Error),
     InvalidEnvelope(&'static str),
+    /// The values of the line would take far more memory than its text.
+    TooDense,
     /// The method is unknown, or is not sent in this direction.
     UnknownMethod,
     /// A request that needs a reply has no ID.
@@ -148,6 +150,7 @@ impl std::fmt::Display for DecodeError {
             DecodeErrorKind::InvalidEnvelope(reason) => {
                 write!(f, "invalid SV1 envelope: {reason}")?
             }
+            DecodeErrorKind::TooDense => f.write_str("SV1 message has too many values")?,
             DecodeErrorKind::UnknownMethod => f.write_str("unknown SV1 method")?,
             DecodeErrorKind::MissingId => f.write_str("SV1 request has no id")?,
             DecodeErrorKind::UnexpectedResponse => f.write_str("unexpected SV1 response")?,

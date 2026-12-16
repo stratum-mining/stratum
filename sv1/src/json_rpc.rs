@@ -89,7 +89,19 @@ impl Message {
         Message::request(None, method, Value::Array(params))
     }
 
+    /// Decodes one line.
+    ///
+    /// A line whose values would take far more memory than its text is refused with
+    /// [`DecodeErrorKind::TooDense`]. A decoded message holds at most about 4 KiB plus five times
+    /// the length of its line, so a short line can still hold many times its length, and a caller
+    /// that queues messages should bound the queue.
+    ///
+    /// Deserializing a [`Message`] with serde, such as through `serde_json::from_str`, skips this
+    /// check.
     pub fn decode(line: &str) -> Result<Message, DecodeError> {
+        if tree_size(line) > 4 * line.len() + 4096 {
+            return Err(DecodeError::new(DecodeErrorKind::TooDense));
+        }
         let raw: RawEnvelope =
             serde_json::from_str(line).map_err(|e| DecodeError::new(DecodeErrorKind::Json(e)))?;
         raw.classify()
@@ -116,6 +128,27 @@ impl RpcResponse {
             result: Err(error),
         }
     }
+}
+
+/// An upper estimate of the bytes the [`Value`] trees of `line` take, without their strings.
+fn tree_size(line: &str) -> usize {
+    let mut size = 0;
+    let mut bytes = line.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'{' => size += 640, // a whole B-tree node
+            b'[' => size += 128, // room for four values
+            b',' | b':' => size += 64,
+            // Skips to the closing quote, stepping over escaped characters.
+            b'"' => {
+                while bytes.find(|b| matches!(b, b'"' | b'\\')) == Some(b'\\') {
+                    bytes.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    size
 }
 
 impl Method {
@@ -708,6 +741,42 @@ mod tests {
         assert!(format!("{error:?}").len() < 200);
         let error = serde_json::from_str::<Message>(&line).unwrap_err();
         assert!(error.to_string().len() < 200);
+    }
+
+    #[test]
+    fn lines_denser_than_their_length_are_refused() {
+        for unit in [
+            r#"{"":{}}"#,
+            r#"{"":0}"#,
+            r#"{"":{"":{"":0}}}"#,
+            "[[]]",
+            "0",
+        ] {
+            let values = vec![unit; 5000].join(",");
+            for line in [
+                format!(r#"{{"id":1,"method":"mining.submit","params":[{values}]}}"#),
+                format!(r#"{{"id":1,"result":[{values}]}}"#),
+                format!(r#"{{"id":1,"error":[20,"Rejected",[{values}]]}}"#),
+            ] {
+                let error = reject(&line);
+                assert!(
+                    matches!(error.kind, DecodeErrorKind::TooDense),
+                    "{unit}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn punctuation_in_strings_is_not_counted() {
+        for text in [
+            r#"{"a":{"b":{"c":{"d":{"e":1}}}}}"#.to_string(),
+            r#"\"{[,:\\"#.repeat(1000),
+        ] {
+            let line = json!({"id": 1, "method": "mining.authorize", "params": ["w", text]});
+            assert_eq!(request(&line.to_string()).params, json!(["w", text]));
+        }
+        assert_eq!(tree_size(r#"["\\",0]"#), 128 + 64);
     }
 
     #[test]
