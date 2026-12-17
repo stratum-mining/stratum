@@ -225,7 +225,7 @@ impl<T: GetSize> GetSize for Seq0255<'_, T> {
     fn get_size(&self) -> usize {
         let mut size = Self::HEADERSIZE;
         for with_size in &self.0 {
-            size += with_size.get_size()
+            size = size.saturating_add(with_size.get_size())
         }
         size
     }
@@ -235,7 +235,7 @@ impl<T: GetSize> GetSize for Seq0255Owned<T> {
     fn get_size(&self) -> usize {
         let mut size = Self::HEADERSIZE;
         for with_size in &self.0 {
-            size += with_size.get_size()
+            size = size.saturating_add(with_size.get_size())
         }
         size
     }
@@ -366,7 +366,7 @@ impl<T: GetSize> GetSize for Seq064K<'_, T> {
     fn get_size(&self) -> usize {
         let mut size = Self::HEADERSIZE;
         for with_size in &self.0 {
-            size += with_size.get_size()
+            size = size.saturating_add(with_size.get_size())
         }
         size
     }
@@ -376,7 +376,7 @@ impl<T: GetSize> GetSize for Seq064KOwned<T> {
     fn get_size(&self) -> usize {
         let mut size = Self::HEADERSIZE;
         for with_size in &self.0 {
-            size += with_size.get_size()
+            size = size.saturating_add(with_size.get_size())
         }
         size
     }
@@ -830,7 +830,7 @@ impl<T: GetSize> GetSize for Sv2Option<'_, T> {
     fn get_size(&self) -> usize {
         let mut size = Self::HEADERSIZE;
         for with_size in &self.0 {
-            size += with_size.get_size()
+            size = size.saturating_add(with_size.get_size())
         }
         size
     }
@@ -840,7 +840,7 @@ impl<T: GetSize> GetSize for Sv2OptionOwned<T> {
     fn get_size(&self) -> usize {
         let mut size = Self::HEADERSIZE;
         for with_size in &self.0 {
-            size += with_size.get_size()
+            size = size.saturating_add(with_size.get_size())
         }
         size
     }

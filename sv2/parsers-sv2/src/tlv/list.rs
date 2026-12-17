@@ -130,20 +130,21 @@ impl<'a> TlvList<'a> {
             (message.extension_type() & 0x7fff) | ((message.channel_bit() as u16) << 15);
         let message_type = message.message_type();
 
-        // Serialize the base message
-        let mut payload = crate::binary_sv2::to_bytes(message).map_err(TlvError::EncodingError)?;
-
-        // Append TLV data directly from bytes
         let tlv_bytes: &[u8] = match self {
             TlvList::Bytes(data) => data,
             TlvList::Owned(bytes) => bytes.as_slice(),
         };
 
         // Reject frames whose payload does not fit the 24-bit length field.
-        let payload_len = payload.len() + tlv_bytes.len();
+        let payload_len = message.get_size().saturating_add(tlv_bytes.len());
         if payload_len > SV2_FRAME_MAX_PAYLOAD_SIZE {
             return Err(TlvError::FramePayloadTooLong(payload_len));
         }
+
+        // Serialize the base message
+        let mut payload = crate::binary_sv2::to_bytes(message).map_err(TlvError::EncodingError)?;
+
+        // Append TLV data directly from bytes
         payload.extend_from_slice(tlv_bytes);
 
         // Calculate payload length
@@ -168,7 +169,7 @@ mod tests {
         IsSv2Message, Mining, SubmitSharesStandard,
     };
     use alloc::vec;
-    use binary_sv2::Seq064K;
+    use binary_sv2::{EncodableField, Seq064K};
     use extensions_sv2::{
         RequestExtensions, EXTENSION_TYPE_EXTENSIONS_NEGOTIATION, MESSAGE_TYPE_REQUEST_EXTENSIONS,
     };
@@ -395,6 +396,42 @@ mod tests {
             list.build_frame_bytes_with_tlvs(message),
             Err(TlvError::FramePayloadTooLong(len))
                 if len == SV2_FRAME_MAX_PAYLOAD_SIZE + 1
+        ));
+    }
+
+    struct Huge;
+
+    impl GetSize for Huge {
+        fn get_size(&self) -> usize {
+            usize::MAX
+        }
+    }
+
+    impl From<Huge> for EncodableField<'_> {
+        fn from(_: Huge) -> Self {
+            unreachable!("an oversized message is rejected before it is encoded")
+        }
+    }
+
+    impl IsSv2Message for Huge {
+        fn message_type(&self) -> u8 {
+            0
+        }
+        fn channel_bit(&self) -> bool {
+            false
+        }
+        fn extension_type(&self) -> u16 {
+            0
+        }
+    }
+
+    #[test]
+    fn test_build_frame_bytes_with_tlvs_rejects_an_oversized_message_without_encoding_it() {
+        let list = TlvList::from_bytes(&[0u8; 5]);
+
+        assert!(matches!(
+            list.build_frame_bytes_with_tlvs(Huge),
+            Err(TlvError::FramePayloadTooLong(usize::MAX))
         ));
     }
 }

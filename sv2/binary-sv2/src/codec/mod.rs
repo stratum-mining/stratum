@@ -81,6 +81,9 @@ pub trait SizeHint {
 /// encodable type.
 pub trait GetSize {
     /// `get_size` returns total size of the type in bytes.
+    ///
+    /// Sizes saturate at [`usize::MAX`] instead of wrapping. An implementation that adds up parts
+    /// has to use [`usize::saturating_add`].
     fn get_size(&self) -> usize;
 }
 
