@@ -65,13 +65,11 @@ impl JobOrigin {
 /// them (no coinbase outputs) or reassembled:
 ///
 /// - The extranonce slot the bytes leave between prefix and suffix is taken to be the channel's
-///   full extranonce size. The crate verifies it only as far as the bytes still deserialize as a
-///   coinbase around a slot of that size (the check below): where the slot sits or what it means
-///   is not checked.
-/// - The bytes around a zero-filled slot must deserialize as a coinbase transaction, which is
-///   how the crate computes a merkle root from them (see
-///   [`merkle_root_from_path`](crate::merkle_root::merkle_root_from_path)). Otherwise the job is
-///   refused with
+///   full extranonce size. The bytes around a zero-filled slot of that size must deserialize as a
+///   coinbase transaction, which is how the crate computes a merkle root from them (see
+///   [`merkle_root_from_path`](crate::merkle_root::merkle_root_from_path)), and the slot must be
+///   the last push of the scriptSig, with `coinbase_tx_suffix` beginning with the input's
+///   nSequence (§5.1.2.1). Otherwise the job is refused with
 ///   [`JobFactoryError::InvalidPrebuiltCoinbase`](error::JobFactoryError::InvalidPrebuiltCoinbase)
 ///   and the channel is left unchanged.
 /// - The coinbase of a found block is reported as

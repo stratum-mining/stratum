@@ -294,7 +294,10 @@ impl GroupChannel {
     /// if the template's `coinbase_prefix` pushes the assembled coinbase `scriptSig` past its
     /// budget. The constructor can only check against the spec's worst-case prefix (see
     /// [`JobFactory::fits_script_sig_budget`]), so this is where an out-of-spec Template Provider
-    /// is caught.
+    /// is caught. Likewise wrapping
+    /// [`JobFactoryError::InvalidCoinbasePrefix`](crate::server::jobs::error::JobFactoryError::InvalidCoinbasePrefix)
+    /// if that `coinbase_prefix` is not complete script operations, so the full extranonce would
+    /// not be the last push of the scriptSig.
     pub fn on_new_template(
         &mut self,
         template: NewTemplateOwned,
@@ -362,7 +365,8 @@ impl GroupChannel {
     /// wrapping
     /// [`JobFactoryError::InvalidPrebuiltCoinbase`](crate::server::jobs::error::JobFactoryError::InvalidPrebuiltCoinbase)
     /// if the bytes around the group's extranonce slot do not deserialize as a coinbase
-    /// transaction. The group channel is left unchanged in every error case.
+    /// transaction or the slot is not the last push of its scriptSig. The group channel is left
+    /// unchanged in every error case.
     pub fn on_prebuilt_job(&mut self, job: PrebuiltJob) -> Result<u32, GroupChannelError> {
         if let Some(ntime_start) = job.ntime_start {
             let chain_tip = self

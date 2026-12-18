@@ -35,9 +35,9 @@ use crate::{
 use binary_sv2::{B0255Owned, Sv2OptionOwned};
 use bitcoin::{
     absolute::LockTime,
-    consensus::{serialize, Decodable},
+    consensus::{deserialize, serialize, Decodable},
     transaction::{OutPoint, Transaction, TxIn, TxOut, Version},
-    Amount, Sequence,
+    Amount, Script, Sequence,
 };
 use mining_sv2::{NewExtendedMiningJobOwned, NewMiningJobOwned, SetCustomMiningJobOwned};
 use std::convert::TryInto;
@@ -424,7 +424,9 @@ impl JobFactory {
     /// available template revenue.
     ///
     /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if the template's `coinbase_prefix`, the
-    /// pool/miner tag and the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`].
+    /// pool/miner tag and the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`], and
+    /// [`JobFactoryError::InvalidCoinbasePrefix`] if the template's `coinbase_prefix` is not
+    /// complete script operations.
     #[allow(clippy::too_many_arguments)]
     pub fn new_custom_job(
         &self,
@@ -443,6 +445,12 @@ impl JobFactory {
             > MAX_SCRIPT_SIG_SIZE
         {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
+        }
+
+        // the tag push and the extranonce push follow the template's `coinbase_prefix`, so it has
+        // to end on a complete script operation for the extranonce to be the last push
+        if !is_complete_script(template.coinbase_prefix.as_bytes()) {
+            return Err(JobFactoryError::InvalidCoinbasePrefix);
         }
 
         let coinbase_outputs_sum = additional_coinbase_outputs
@@ -496,12 +504,18 @@ impl JobFactory {
     /// Creates a new Extended Job from a SetCustomMiningJob message.
     ///
     /// Assumes that the SetCustomMiningJob message has already been validated, with the exception
-    /// of its `coinbase_prefix` length: since that arrives from a downstream Job Declarator Client,
-    /// it is bounded here rather than delegated to the caller.
+    /// of its `coinbase_prefix` length and structure: since that arrives from a downstream Job
+    /// Declarator Client, it is checked here rather than delegated to the caller.
     ///
     /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if the message's `coinbase_prefix` and
     /// the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`]. Note that a custom job's
     /// `coinbase_prefix` already embeds the pool/miner tag, so no tag is added on top of it.
+    ///
+    /// Returns [`JobFactoryError::InvalidCoinbasePrefix`] unless `coinbase_prefix` consists of
+    /// complete script operations followed by the opcode that pushes `full_extranonce_size` bytes,
+    /// so that the full extranonce is the last push of the scriptSig. Otherwise a client holding
+    /// two channels with different full extranonce sizes could build the same scriptSig on both,
+    /// cut at two different places, and have each share accepted once on each channel.
     ///
     /// To be used by Extended Channels on a Sv2 Pool Server.
     pub fn new_extended_job_from_custom_job(
@@ -570,8 +584,10 @@ impl JobFactory {
     /// it checks the value against its chain tip.
     ///
     /// Returns [`JobFactoryError::InvalidPrebuiltCoinbase`] if the bytes around a slot of
-    /// `full_extranonce_size` zero bytes do not deserialize as a coinbase transaction: the job's
-    /// merkle root could not be computed from them, see [`merkle_root_from_path`].
+    /// `full_extranonce_size` zero bytes do not deserialize as a coinbase transaction, so the
+    /// job's merkle root could not be computed from them (see [`merkle_root_from_path`]), or if
+    /// the slot is not the last push of the scriptSig, right before the input's nSequence
+    /// (§5.1.2.1).
     pub fn new_extended_job_from_prebuilt_job(
         &mut self,
         channel_id: u32,
@@ -593,6 +609,31 @@ impl JobFactory {
             return Err(JobFactoryError::InvalidPrebuiltCoinbase);
         }
 
+        // the slot is the last push of the scriptSig: the scriptSig ends where the slot ends, so
+        // `coinbase_tx_suffix` begins with the input's nSequence, and the slot's push opcode comes
+        // right before it. the bytes deserialized above as a coinbase with one input, and the
+        // scriptSig follows nVersion (4 bytes), the input count (1 byte) and the null outpoint
+        // (36 bytes)
+        let prefix = job.coinbase_tx_prefix.as_bytes();
+        let mut coinbase = prefix.to_vec();
+        coinbase.extend_from_slice(&vec![0; full_extranonce_size]);
+        coinbase.extend_from_slice(job.coinbase_tx_suffix.as_bytes());
+        let coinbase: Transaction =
+            deserialize(&coinbase).map_err(|_| JobFactoryError::InvalidPrebuiltCoinbase)?;
+        let script_sig = &coinbase.input[0].script_sig;
+        let script_sig_end = 4 + 1 + 36 + serialize(script_sig).len();
+        let script_sig_head = script_sig
+            .as_bytes()
+            .len()
+            .checked_sub(full_extranonce_size)
+            .map(|head_len| &script_sig.as_bytes()[..head_len]);
+        if script_sig_end != prefix.len() + full_extranonce_size
+            || !script_sig_head
+                .is_some_and(|head| ends_with_extranonce_push(head, full_extranonce_size))
+        {
+            return Err(JobFactoryError::InvalidPrebuiltCoinbase);
+        }
+
         let job_message = NewExtendedMiningJobOwned {
             channel_id,
             job_id: self.job_id_factory.next(),
@@ -609,6 +650,28 @@ impl JobFactory {
             job_message,
         ))
     }
+}
+
+// whether `bytes` parse into complete script operations, each push followed by all the bytes it
+// pushes
+fn is_complete_script(bytes: &[u8]) -> bool {
+    Script::from_bytes(bytes)
+        .instructions()
+        .all(|op| op.is_ok())
+}
+
+// whether `script_sig_head`, the scriptSig bytes before the extranonce, is complete script
+// operations followed by the opcode that pushes `full_extranonce_size` bytes, so that the
+// extranonce is the last push of the scriptSig and the scriptSig parses in one way only. that
+// opcode is the single byte whose value is the size, which only exists for sizes up to 75 (0x4b)
+fn ends_with_extranonce_push(script_sig_head: &[u8], full_extranonce_size: usize) -> bool {
+    script_sig_head
+        .split_last()
+        .is_some_and(|(&push, script_ops)| {
+            push <= 0x4b
+                && usize::from(push) == full_extranonce_size
+                && is_complete_script(script_ops)
+        })
 }
 
 // impl block with private methods
@@ -632,6 +695,10 @@ impl JobFactory {
         // rely on, silently mis-slicing the coinbase.
         if m.coinbase_prefix.len() + full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
+        }
+
+        if !ends_with_extranonce_push(m.coinbase_prefix.as_bytes(), full_extranonce_size) {
+            return Err(JobFactoryError::InvalidCoinbasePrefix);
         }
 
         let deserialized_outputs =
@@ -721,6 +788,12 @@ impl JobFactory {
             > MAX_SCRIPT_SIG_SIZE
         {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
+        }
+
+        // the tag push and the extranonce push follow the template's `coinbase_prefix`, so it has
+        // to end on a complete script operation for the extranonce to be the last push
+        if !is_complete_script(template.coinbase_prefix.as_bytes()) {
+            return Err(JobFactoryError::InvalidCoinbasePrefix);
         }
 
         // check that the sum of the additional coinbase outputs is equal to the value remaining in
@@ -1178,6 +1251,43 @@ mod tests {
     }
 
     #[test]
+    fn test_template_rejects_incomplete_coinbase_prefix() {
+        // 0x05 pushes 5 bytes but only 1 follows, so the tag push and the extranonce push the
+        // factory appends would be read as data of that push
+        let coinbase_prefix = vec![0x52, 0x05, 0xaa];
+        let mut job_factory = JobFactory::new(true, None, None);
+        let chain_tip = ChainTip::new([0u8; 32].into(), 503543726, 1746839905);
+
+        assert!(matches!(
+            job_factory
+                .new_extended_job(
+                    1,
+                    None,
+                    vec![0; 32],
+                    template_with_coinbase_prefix(coinbase_prefix.clone()),
+                    coinbase_reward_outputs(),
+                    32,
+                )
+                .unwrap_err(),
+            JobFactoryError::InvalidCoinbasePrefix
+        ));
+        assert!(matches!(
+            job_factory
+                .new_custom_job(
+                    1,
+                    1,
+                    vec![0].try_into().unwrap(),
+                    chain_tip,
+                    template_with_coinbase_prefix(coinbase_prefix),
+                    coinbase_reward_outputs(),
+                    32,
+                )
+                .unwrap_err(),
+            JobFactoryError::InvalidCoinbasePrefix
+        ));
+    }
+
+    #[test]
     fn test_job_id_wraps_to_zero_after_u32_max() {
         let mut job_factory = JobFactory::new(true, None, None);
 
@@ -1212,7 +1322,9 @@ mod tests {
         let mut job_factory = JobFactory::new(true, None, None);
 
         let job = job_factory.new_extended_job_from_custom_job(
-            custom_job_with_coinbase_prefix(vec![0xab; MAX_SCRIPT_SIG_SIZE - 32]),
+            custom_job_with_coinbase_prefix(
+                [vec![0xab; MAX_SCRIPT_SIG_SIZE - 33], vec![32]].concat(),
+            ),
             vec![0; 32],
             32,
         );
@@ -1220,7 +1332,9 @@ mod tests {
 
         // one byte over the budget yields a consensus-invalid coinbase
         let job = job_factory.new_extended_job_from_custom_job(
-            custom_job_with_coinbase_prefix(vec![0xab; MAX_SCRIPT_SIG_SIZE - 32 + 1]),
+            custom_job_with_coinbase_prefix(
+                [vec![0xab; MAX_SCRIPT_SIG_SIZE - 32], vec![32]].concat(),
+            ),
             vec![0; 32],
             32,
         );
@@ -1232,7 +1346,7 @@ mod tests {
         // a hostile downstream can otherwise push the scriptSig past the 252 byte CompactSize
         // threshold, which would also mis-slice the prefix/suffix split
         let job = job_factory.new_extended_job_from_custom_job(
-            custom_job_with_coinbase_prefix(vec![0xab; 250]),
+            custom_job_with_coinbase_prefix([vec![0xab; 249], vec![32]].concat()),
             vec![0; 32],
             32,
         );
@@ -1243,11 +1357,51 @@ mod tests {
     }
 
     #[test]
+    fn test_custom_job_rejects_coinbase_prefix_without_extranonce_push() {
+        let mut job_factory = JobFactory::new(true, None, None);
+        let mut new_job = |coinbase_prefix: Vec<u8>| {
+            job_factory.new_extended_job_from_custom_job(
+                custom_job_with_coinbase_prefix(coinbase_prefix),
+                vec![0; 4],
+                12,
+            )
+        };
+
+        // OP_2, then the push of the 12-byte full extranonce
+        assert!(new_job(vec![0x52, 12]).is_ok());
+
+        for coinbase_prefix in [
+            vec![],
+            // the last byte pushes 8 bytes, so the scriptSig ends with 4 bytes after that push
+            vec![0x52, 8],
+            // 0x05 pushes 5 bytes but only 1 follows, so the push of the extranonce is swallowed
+            vec![0x05, 0xaa, 12],
+        ] {
+            assert!(matches!(
+                new_job(coinbase_prefix).unwrap_err(),
+                JobFactoryError::InvalidCoinbasePrefix
+            ));
+        }
+
+        // 0x4c is OP_PUSHDATA1, not a push of 76 bytes
+        assert!(matches!(
+            job_factory
+                .new_extended_job_from_custom_job(
+                    custom_job_with_coinbase_prefix(vec![0x4c]),
+                    vec![],
+                    0x4c,
+                )
+                .unwrap_err(),
+            JobFactoryError::InvalidCoinbasePrefix
+        ));
+    }
+
+    #[test]
     fn test_custom_job_without_witness_commitment() {
         // coinbase_reward_outputs() carries no witness commitment, so BIP141 forbids a coinbase
         // witness: the bytes a found block is assembled from have none to strip
         let mut job_factory = JobFactory::new(true, None, None);
-        let coinbase_prefix = vec![0xab; 4];
+        let coinbase_prefix = [vec![0xab; 3], vec![32]].concat();
         let full_extranonce = vec![0xee; 32];
 
         let job = job_factory
@@ -1317,6 +1471,30 @@ mod tests {
             job_factory.new_extended_job_from_prebuilt_job(3, vec![0], junk, 32),
             Err(JobFactoryError::InvalidPrebuiltCoinbase)
         ));
+
+        // the slot must be the last push of the scriptSig. both of these still deserialize as a
+        // coinbase: one byte of the scriptSig after the slot (OP_1 at the start of the suffix,
+        // with the scriptSig length raised by one), and a push of 31 bytes before the 32-byte slot
+        let mut prefix = job.coinbase_tx_prefix.to_owned_bytes();
+        prefix[41] += 1;
+        let mut suffix = job.coinbase_tx_suffix.to_owned_bytes();
+        suffix.insert(0, 0x51);
+        let mut wrong_push = job.coinbase_tx_prefix.to_owned_bytes();
+        *wrong_push.last_mut().unwrap() = 31;
+        for (coinbase_tx_prefix, coinbase_tx_suffix) in [
+            (prefix, suffix),
+            (wrong_push, job.coinbase_tx_suffix.to_owned_bytes()),
+        ] {
+            let not_last_push = PrebuiltJob {
+                coinbase_tx_prefix: coinbase_tx_prefix.try_into().unwrap(),
+                coinbase_tx_suffix: coinbase_tx_suffix.try_into().unwrap(),
+                ..job.clone()
+            };
+            assert!(matches!(
+                job_factory.new_extended_job_from_prebuilt_job(3, vec![0], not_last_push, 32),
+                Err(JobFactoryError::InvalidPrebuiltCoinbase)
+            ));
+        }
 
         let extended_job = job_factory
             .new_extended_job_from_prebuilt_job(3, vec![0], job.clone(), 32)
