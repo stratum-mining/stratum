@@ -150,9 +150,13 @@ impl Responder {
     /// Constructs a new [`Responder`] with the necessary cryptographic state for the Noise NX
     /// protocol handshake. It generates ephemeral and static key pairs for the responder and
     /// prepares the handshake state. The certificate over the static key is signed here with the
-    /// authority keypair, valid from now for `cert_validity` seconds, and sent in
-    /// [`Self::step_1`]. The [`Responder`] does not keep the authority keypair; the caller's
-    /// copy is the caller's to erase.
+    /// authority keypair and sent in [`Self::step_1`]. It is valid from `cert_validity` seconds
+    /// before now until `cert_validity` seconds after it, so that a client accepts it with its
+    /// clock that far behind this host's or that far ahead of it. Both ends are `u32` unix
+    /// times: a start before the epoch is the epoch, and an end past `u32::MAX` is `u32::MAX`.
+    /// That holds while this host's clock itself fits a `u32` unix time; past that the reading
+    /// wraps before the window is computed. The [`Responder`] does not keep the authority
+    /// keypair; the caller's copy is the caller's to erase.
     ///
     /// # Security
     ///
@@ -161,10 +165,10 @@ impl Responder {
     /// 4.5.3, 4.7), and neither the spec nor this crate defines revocation, so a compromise of
     /// that host leaks a key that impersonates the operator to every client for as long as any of
     /// them keeps trusting it. The static key is generated here and discarded with the
-    /// [`Responder`], so it cannot be certified in advance, and the certificate lifetime is
-    /// whatever `cert_validity` says on the same host. Use it for development and testing. A
-    /// server outside those should hold only a static key and a certificate issued where the
-    /// authority private key is kept: see [`Self::from_certificate`].
+    /// [`Responder`], so it cannot be certified in advance, and the certificate's expiry is
+    /// chosen on the same host. Use it for development and testing. A server outside those
+    /// should hold only a static key and a certificate issued where the authority private key is
+    /// kept: see [`Self::from_certificate`].
     #[cfg(feature = "std")]
     pub fn new(authority_key: Keypair, cert_validity: u32) -> Box<Self> {
         let now = std::time::SystemTime::now()
@@ -177,7 +181,10 @@ impl Responder {
     /// Creates a new [`Responder`] instance with the provided authority keypair, certificate
     /// validity, the current time and a custom random number generator.
     ///
-    /// See [`Self::new`] for more details.
+    /// See [`Self::new`] for more details. `now` is the unix time the certificate is signed at:
+    /// its validity window runs from `cert_validity` seconds before `now` to `cert_validity`
+    /// seconds after it, with a start before the epoch moved to the epoch and an end past
+    /// `u32::MAX` moved to `u32::MAX`.
     ///
     /// The current time and the custom random number generator should be provided in order to not
     /// implicitely rely on `std` and allow `no_std` environments to provide a hardware random
@@ -191,7 +198,7 @@ impl Responder {
     ) -> Box<Self> {
         let s = Self::generate_key_with_rng(rng);
         let certificate = SignatureNoiseMessage::sign_with_rng(
-            now,
+            now.saturating_sub(cert_validity),
             now.saturating_add(cert_validity),
             &s.x_only_public_key().0,
             &authority_key,
@@ -402,6 +409,7 @@ impl Drop for Responder {
 mod test {
 
     use super::*;
+    use crate::{CertificateError, CERTIFICATE_TIME_LEEWAY};
 
     fn make_responder() -> Box<Responder> {
         use rand::{rngs::StdRng, SeedableRng};
@@ -415,23 +423,43 @@ mod test {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn new_certifies_the_static_key_from_the_given_time() {
+    fn new_certifies_the_static_key_around_the_given_time() {
         use rand::{rngs::StdRng, SeedableRng};
 
         let mut rng = StdRng::seed_from_u64(7);
         let authority = Keypair::new(&Secp256k1::new(), &mut rng);
-        let responder = Responder::new_with_now_rng(authority, 60, 100, &mut rng);
+        let now = 10_000;
+        let responder = Responder::new_with_now_rng(authority, 60, now, &mut rng);
 
-        assert_eq!(responder.certificate.valid_from, 100);
-        assert_eq!(responder.certificate.not_valid_after, 160);
-        assert_eq!(
+        // `cert_validity` on each side of the signing time.
+        assert_eq!(responder.certificate.valid_from, 9_940);
+        assert_eq!(responder.certificate.not_valid_after, 10_060);
+        let verify = |client_now| {
             responder.certificate.verify_with_now(
                 &responder.s.x_only_public_key().0,
                 &authority.x_only_public_key().0,
-                100,
-            ),
-            Ok(())
+                client_now,
+            )
+        };
+        // A client accepts the certificate with its clock at the signing time, or behind it by
+        // `cert_validity` and the client's own leeway, and no further.
+        let furthest_behind = 9_940 - CERTIFICATE_TIME_LEEWAY;
+        assert_eq!(verify(now), Ok(()));
+        assert_eq!(verify(furthest_behind), Ok(()));
+        assert_eq!(
+            verify(furthest_behind - 1),
+            Err(CertificateError::NotYetValid {
+                valid_from: 9_940,
+                now: furthest_behind - 1,
+            })
         );
+
+        // Both ends of the window stay inside a `u32` unix time.
+        let responder = Responder::new_with_now_rng(authority, 60, 30, &mut rng);
+        assert_eq!(responder.certificate.valid_from, 0);
+        assert_eq!(responder.certificate.not_valid_after, 90);
+        let responder = Responder::new_with_now_rng(authority, 60, u32::MAX - 10, &mut rng);
+        assert_eq!(responder.certificate.not_valid_after, u32::MAX);
     }
 
     #[test]
