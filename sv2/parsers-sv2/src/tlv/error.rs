@@ -36,8 +36,7 @@ pub enum TlvError {
         actual: usize,
     },
 
-    /// The frame carries more TLV fields of one negotiated extension than an extension can
-    /// define.
+    /// The list holds more TLV fields of one extension than an extension can define.
     TooManyFields,
 }
 
@@ -70,7 +69,7 @@ impl fmt::Display for TlvError {
             ),
             TlvError::TooManyFields => write!(
                 f,
-                "Frame carries more TLV fields of one extension than an extension can define"
+                "TLV list holds more fields of one extension than an extension can define"
             ),
         }
     }

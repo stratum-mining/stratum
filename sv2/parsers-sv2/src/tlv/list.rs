@@ -35,9 +35,21 @@ impl<'a> TlvList<'a> {
     /// Creates a new TLV list from a slice of TLVs (building mode).
     ///
     /// Encodes the TLVs to raw bytes and stores them in an owned vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode error of a TLV that [`Tlv::encode`] rejects, and
+    /// [`TlvError::TooManyFields`] if `tlvs` holds more than 256 fields of one extension, the
+    /// number of field types an extension can define.
     pub fn from_slice(tlvs: &[Tlv]) -> Result<Self, TlvError> {
         let mut bytes = Vec::new();
+        let mut counts = BTreeMap::new();
         for tlv in tlvs {
+            let count = counts.entry(tlv.r#type.extension_type).or_insert(0);
+            *count += 1;
+            if *count > MAX_FIELDS_PER_EXTENSION {
+                return Err(TlvError::TooManyFields);
+            }
             bytes.extend_from_slice(&tlv.encode()?);
         }
         Ok(Self::Owned(bytes))
