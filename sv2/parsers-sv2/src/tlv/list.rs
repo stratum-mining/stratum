@@ -377,6 +377,22 @@ mod tests {
     }
 
     #[test]
+    fn test_tlv_list_from_slice_bounds_the_fields_of_an_extension() {
+        let field = Tlv::new(0x0002, 0x01, vec![]).unwrap();
+        let other = Tlv::new(0x0003, 0x01, vec![]).unwrap();
+
+        let mut tlvs = [vec![field.clone(); 256], vec![other; 256]].concat();
+        let list = TlvList::from_slice(&tlvs).unwrap();
+        assert_eq!(list.for_extensions(&[0x0002, 0x0003]).unwrap(), tlvs);
+
+        tlvs.push(field);
+        assert!(matches!(
+            TlvList::from_slice(&tlvs),
+            Err(TlvError::TooManyFields)
+        ));
+    }
+
+    #[test]
     fn test_tlv_list_empty() {
         let list = TlvList::from_bytes(&[] as &[u8]);
         let tlvs: Vec<Tlv> = list.iter().collect::<Result<_, _>>().unwrap();
