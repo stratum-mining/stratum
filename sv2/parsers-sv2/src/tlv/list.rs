@@ -77,16 +77,14 @@ impl<'a> TlvList<'a> {
     /// negotiated extension, the number of field types an extension can define.
     pub fn for_extensions(&self, negotiated: &[u16]) -> Result<Vec<Tlv>, TlvError> {
         let mut tlvs = Vec::new();
-        let mut fields_per_extension = BTreeMap::new();
+        let mut counts: BTreeMap<u16, usize> = negotiated.iter().map(|ext| (*ext, 0)).collect();
         for tlv in self.iter() {
             let tlv = tlv?;
-            let extension_type = tlv.r#type.extension_type;
-            if negotiated.contains(&extension_type) {
-                let fields = fields_per_extension.entry(extension_type).or_insert(0);
-                if *fields == MAX_FIELDS_PER_EXTENSION {
+            if let Some(count) = counts.get_mut(&tlv.r#type.extension_type) {
+                *count += 1;
+                if *count > MAX_FIELDS_PER_EXTENSION {
                     return Err(TlvError::TooManyFields);
                 }
-                *fields += 1;
                 tlvs.push(tlv);
             }
         }
