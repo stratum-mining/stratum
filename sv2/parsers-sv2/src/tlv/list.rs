@@ -375,6 +375,19 @@ mod tests {
     }
 
     #[test]
+    fn test_tlv_list_for_extensions_ignores_repeats_in_the_negotiated_list() {
+        let tlv1 = Tlv::new(0x0002, 0x01, b"worker1".to_vec()).unwrap();
+        let tlv2 = Tlv::new(0x0003, 0x01, b"data".to_vec()).unwrap();
+        let tlv3 = Tlv::new(0x0002, 0x02, b"other".to_vec()).unwrap();
+        let list = TlvList::from_slice(&[tlv1.clone(), tlv2, tlv3.clone()]).unwrap();
+
+        assert_eq!(
+            list.for_extensions(&[0x0002; u16::MAX as usize]),
+            Ok(vec![tlv1, tlv3])
+        );
+    }
+
+    #[test]
     fn test_tlv_list_from_slice_bounds_the_fields_of_an_extension() {
         let field = Tlv::new(0x0002, 0x01, vec![]).unwrap();
         let other = Tlv::new(0x0003, 0x01, vec![]).unwrap();
