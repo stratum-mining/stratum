@@ -37,8 +37,9 @@ pub struct GroupChannel {
     /// Currently active mining job for the group channel
     active_job: Option<NewExtendedMiningJobOwned>,
     /// Full extranonce size for jobs associated with this group channel.
-    /// The constructor initializes this as None, but as new channels are added, we keep this updated.
-    /// At no point in time, two channels can belong to the same group while having different full extranonce sizes.
+    /// The constructor initializes this as None, the first channel added sets it, and
+    /// `set_full_extranonce_size` replaces it when the upstream changes the size of the group's
+    /// channels. A channel only joins the group with this same full extranonce size.
     full_extranonce_size: Option<usize>,
 }
 
@@ -141,6 +142,22 @@ impl GroupChannel {
     /// Returns the full extranonce size for jobs associated with this group channel.
     pub fn get_full_extranonce_size(&self) -> Option<usize> {
         self.full_extranonce_size
+    }
+
+    /// Sets the full extranonce size for jobs associated with this group channel.
+    ///
+    /// The upstream changes the full extranonce size of the channels in a group by sending them
+    /// a `SetExtranoncePrefix` with a prefix of a different length. The size given here is the
+    /// one the group's next jobs are built for, and the one
+    /// [`add_channel_id`](Self::add_channel_id) checks a joining channel against.
+    ///
+    /// The channel IDs and the jobs are kept: the upstream decides which channels belong to the
+    /// group, and the jobs it already sent stay the ones a `SetNewPrevHash` refers to. Those jobs
+    /// were sent for the previous size, and the group does not record a size per job, so
+    /// [`get_full_extranonce_size`](Self::get_full_extranonce_size) describes only the jobs
+    /// received after this call.
+    pub fn set_full_extranonce_size(&mut self, full_extranonce_size: usize) {
+        self.full_extranonce_size = Some(full_extranonce_size);
     }
 
     /// Handles a newly received [`NewExtendedMiningJob`](mining_sv2::NewExtendedMiningJob) message from upstream.
@@ -332,6 +349,50 @@ mod tests {
         assert_eq!(group_channel.get_channel_ids_count(), 2);
         assert!(!group_channel.has_channel_id(3));
         assert_eq!(group_channel.get_full_extranonce_size(), Some(10));
+    }
+
+    #[test]
+    fn test_set_full_extranonce_size_keeps_channel_ids_and_jobs() {
+        let mut group_channel = GroupChannel::new(1);
+        group_channel.add_channel_id(1, 10).unwrap();
+        group_channel.add_channel_id(2, 10).unwrap();
+
+        let future_job = NewExtendedMiningJobOwned {
+            channel_id: 1,
+            job_id: 7,
+            ntime_start: Sv2Option::new(None),
+            version: 536870912,
+            version_rolling_allowed: true,
+            coinbase_tx_prefix: vec![0].try_into().unwrap(),
+            coinbase_tx_suffix: vec![0].try_into().unwrap(),
+            merkle_path: vec![].try_into().unwrap(),
+        };
+        group_channel.on_new_extended_mining_job(future_job);
+
+        group_channel.set_full_extranonce_size(12);
+        assert_eq!(group_channel.get_full_extranonce_size(), Some(12));
+
+        // the channels that were in the group still are
+        assert_eq!(group_channel.get_channel_ids_count(), 2);
+        assert!(group_channel.has_channel_id(1));
+        assert!(group_channel.has_channel_id(2));
+
+        // the job the group held can still be activated
+        group_channel
+            .on_set_new_prev_hash(SetNewPrevHashMp {
+                channel_id: 1,
+                job_id: 7,
+                prev_hash: [0; 32].into(),
+                nbits: 503543726,
+                ntime_start: 1746839905,
+            })
+            .unwrap();
+        assert_eq!(group_channel.get_active_job().unwrap().job_id, 7);
+
+        // a joining channel is now checked against the new size
+        assert!(group_channel.add_channel_id(3, 10).is_err());
+        group_channel.add_channel_id(3, 12).unwrap();
+        assert!(group_channel.has_channel_id(3));
     }
 
     #[test]
