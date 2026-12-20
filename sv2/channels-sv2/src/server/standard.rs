@@ -79,6 +79,10 @@ use tracing::{debug, warn};
 /// - the channel's unique `extranonce_prefix`
 /// - the channel's requested max target (limit established by the client)
 /// - the channel's current target
+/// - the target for the channel's nominal hashrate (see
+///   [`get_hashrate_target`](Self::get_hashrate_target))
+/// - the target of the upstream channel, if any (see
+///   [`set_upstream_target`](Self::set_upstream_target))
 /// - the channel's mapping between `job_id` and target
 /// - the channel's nominal hashrate
 /// - whether the channel's nominal hashrate is treated as stable
@@ -94,6 +98,8 @@ pub struct StandardChannel {
     extranonce_prefix: ExtranoncePrefix,
     requested_max_target: Target,
     target: Target,
+    hashrate_target: Target,
+    upstream_target: Option<Target>,
     job_id_to_target: HashMap<u32, Target>,
     nominal_hashrate: f32,
     stable_hashrate: bool,
@@ -256,6 +262,8 @@ impl StandardChannel {
             extranonce_prefix,
             requested_max_target,
             target,
+            hashrate_target: target,
+            upstream_target: None,
             job_id_to_target: HashMap::new(),
             nominal_hashrate,
             stable_hashrate: false,
@@ -386,6 +394,52 @@ impl StandardChannel {
         Ok(())
     }
 
+    /// Returns the target for the channel's nominal hashrate at its expected share rate, clamped
+    /// to `requested_max_target`, as computed when the channel was opened or by the last accepted
+    /// [`update_channel`](Self::update_channel).
+    /// [`set_nominal_hashrate`](Self::set_nominal_hashrate) leaves it as it is, as it does the
+    /// channel's target.
+    ///
+    /// It is the channel's target, unless [`set_upstream_target`](Self::set_upstream_target) or
+    /// [`set_target`](Self::set_target) put the channel at another one.
+    pub fn get_hashrate_target(&self) -> &Target {
+        &self.hashrate_target
+    }
+
+    /// Sets the target of the upstream channel this channel's shares are forwarded to, as a proxy
+    /// such as a Job Declaration Client has, or clears it with `None`.
+    ///
+    /// While it is set, the channel's target is the easier of its hashrate target (see
+    /// [`get_hashrate_target`](Self::get_hashrate_target)) and the upstream target, so that the
+    /// channel does not discard shares the upstream channel would credit. It is still clamped to
+    /// `requested_max_target`, which a `SetTarget` MUST NOT exceed (Sv2 spec §5.3.21).
+    /// [`update_channel`](Self::update_channel) keeps applying it.
+    /// A later [`set_target`](Self::set_target) overrides it, until the next `update_channel` or
+    /// `set_upstream_target`.
+    ///
+    /// As with [`set_target`](Self::set_target), a job keeps the target it was created or
+    /// activated with; see [`get_job_target`](Self::get_job_target).
+    ///
+    /// Returns whether the channel's target changed.
+    pub fn set_upstream_target(&mut self, upstream_target: Option<Target>) -> bool {
+        self.upstream_target = upstream_target;
+        let target = self.target_with_upstream();
+        let changed = target != self.target;
+        self.target = target;
+        changed
+    }
+
+    // the target the channel works at: the easier of its hashrate target and the upstream
+    // target, if any, within `requested_max_target`
+    fn target_with_upstream(&self) -> Target {
+        self.upstream_target
+            .map_or(self.hashrate_target, |upstream_target| {
+                self.hashrate_target
+                    .max(upstream_target)
+                    .min(self.requested_max_target)
+            })
+    }
+
     /// Updates the nominal hashrate for this channel.
     pub fn set_nominal_hashrate(&mut self, nominal_hashrate: f32) {
         self.nominal_hashrate = nominal_hashrate;
@@ -436,7 +490,8 @@ impl StandardChannel {
     /// Recomputes target difficulty and updates channel state.
     ///
     /// If the recomputed target is easier than the effective `requested_max_target`,
-    /// the target is clamped to `requested_max_target`.
+    /// the target is clamped to `requested_max_target`. An upstream target set with
+    /// [`set_upstream_target`](Self::set_upstream_target) is then applied to it.
     ///
     /// Returns [`StandardChannelError::UpdateChannelInvalidNominalHashrate`] when
     /// `nominal_hashrate` cannot be converted into a valid target, and
@@ -478,33 +533,24 @@ impl StandardChannel {
             ));
         }
 
-        // debug hex of target_u256 and max_target
-        // just like in share validation
-        // to big-endian for display
-        let target_bytes = target.to_be_bytes();
-        let max_target_bytes = requested_max_target.to_be_bytes();
-
-        // Get the old target for comparison on the debug log
-        // Not really needed for the actual method functionality
-        // But it's useful to have for debugging purposes
-        let old_target = self.target;
-        let old_target_bytes = old_target.to_be_bytes();
-
-        debug!(
-            "updating channel target \nold target:\t{}\nnew target:\t{}\nmax_target:\t{}",
-            bytes_to_hex(&old_target_bytes),
-            bytes_to_hex(&target_bytes),
-            bytes_to_hex(&max_target_bytes)
-        );
-
         // Clamp to max_target rather than error. The client declared max_target as
         // an acceptable difficulty floor, so using it when vardiff would otherwise
         // exceed it is always valid.
         let new_target = target.min(requested_max_target);
 
-        self.target = new_target;
+        self.hashrate_target = new_target;
         self.nominal_hashrate = nominal_hashrate;
         self.requested_max_target = requested_max_target;
+        let old_target = self.target;
+        self.target = self.target_with_upstream();
+
+        // big-endian for display, just like in share validation
+        debug!(
+            "updating channel target \nold target:\t{}\nnew target:\t{}\nmax_target:\t{}",
+            bytes_to_hex(&old_target.to_be_bytes()),
+            bytes_to_hex(&self.target.to_be_bytes()),
+            bytes_to_hex(&self.requested_max_target.to_be_bytes())
+        );
         Ok(())
     }
 
@@ -3939,6 +3985,100 @@ mod tests {
         assert_eq!(channel.get_target(), &target_before);
         assert_eq!(channel.get_requested_max_target(), &max_target);
         assert_eq!(channel.get_nominal_hashrate(), nominal_hashrate);
+    }
+
+    #[test]
+    fn test_upstream_target() {
+        let target_with_top_byte = |top_byte: u8| {
+            let mut bytes = [0xff; 32];
+            bytes[31] = top_byte;
+            Target::from_le_bytes(bytes)
+        };
+        let max_target = target_with_top_byte(0x0f);
+        let mut channel = StandardChannel::new(
+            1,
+            "user_identity".to_string(),
+            ExtranoncePrefix::from_wire(vec![0, 0, 0, 1]).unwrap(),
+            max_target,
+            1_000_000.0,
+            100,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // the hashrate target is clamped to max_target
+        channel
+            .update_channel(1.0, Some(target_with_top_byte(0x00)))
+            .unwrap();
+        assert_eq!(channel.get_hashrate_target(), &target_with_top_byte(0x00));
+        assert_eq!(channel.get_target(), &target_with_top_byte(0x00));
+        channel
+            .update_channel(1_000_000.0, Some(max_target))
+            .unwrap();
+
+        // without an upstream target, the channel is at its hashrate target
+        let hashrate_target = *channel.get_hashrate_target();
+        assert_eq!(channel.get_target(), &hashrate_target);
+        assert!(hashrate_target < target_with_top_byte(0x00));
+
+        // an easier upstream target is the channel's target
+        let easier = target_with_top_byte(0x07);
+        assert!(channel.set_upstream_target(Some(easier)));
+        assert_eq!(channel.get_target(), &easier);
+        assert_eq!(channel.get_hashrate_target(), &hashrate_target);
+        assert!(!channel.set_upstream_target(Some(easier)));
+
+        // update_channel keeps it, with and without a new max_target
+        channel.update_channel(2_000_000.0, None).unwrap();
+        assert!(channel.get_hashrate_target() < &hashrate_target);
+        assert_eq!(channel.get_target(), &easier);
+        channel
+            .update_channel(1_000_000.0, Some(max_target))
+            .unwrap();
+        assert_eq!(channel.get_hashrate_target(), &hashrate_target);
+        assert_eq!(channel.get_target(), &easier);
+
+        // an upstream target above max_target is clamped to it, also when max_target changes
+        assert!(channel.set_upstream_target(Some(Target::from_le_bytes([0xff; 32]))));
+        assert_eq!(channel.get_target(), &max_target);
+        channel
+            .update_channel(1_000_000.0, Some(target_with_top_byte(0x03)))
+            .unwrap();
+        assert_eq!(channel.get_target(), &target_with_top_byte(0x03));
+
+        // an upstream target the cap hides is kept, and applies once the cap allows it
+        assert!(!channel.set_upstream_target(Some(target_with_top_byte(0x7f))));
+        channel
+            .update_channel(1_000_000.0, Some(Target::from_le_bytes([0xff; 32])))
+            .unwrap();
+        assert_eq!(channel.get_target(), &target_with_top_byte(0x7f));
+        channel
+            .update_channel(1_000_000.0, Some(max_target))
+            .unwrap();
+
+        // a harder upstream target leaves the hashrate target
+        let mut harder = [0; 32];
+        harder[20] = 1;
+        let harder = Target::from_le_bytes(harder);
+        assert!(harder < hashrate_target);
+        assert!(channel.set_upstream_target(Some(harder)));
+        assert_eq!(channel.get_target(), &hashrate_target);
+
+        // so does clearing it
+        assert!(channel.set_upstream_target(Some(easier)));
+        assert!(channel.set_upstream_target(None));
+        assert_eq!(channel.get_target(), &hashrate_target);
+        channel.update_channel(2_000_000.0, None).unwrap();
+        assert_eq!(channel.get_target(), channel.get_hashrate_target());
+
+        // set_target holds until the upstream target is set again
+        channel.set_target(target_with_top_byte(0x01)).unwrap();
+        assert_eq!(channel.get_target(), &target_with_top_byte(0x01));
+        assert!(channel.set_upstream_target(None));
+        assert_eq!(channel.get_target(), channel.get_hashrate_target());
     }
 
     #[test]
