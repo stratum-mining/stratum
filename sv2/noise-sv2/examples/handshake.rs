@@ -21,7 +21,7 @@ use secp256k1::{Keypair, Parity, Secp256k1};
 
 // Even parity used in the Schnorr signature process
 const PARITY: Parity = Parity::Even;
-// Validity duration of the responder's certificate, seconds
+// Seconds the responder's certificate is valid on each side of the signing time
 const RESPONDER_CERT_VALIDITY: u32 = 3600;
 
 // Generates a secp256k1 public/private key pair for the responder.

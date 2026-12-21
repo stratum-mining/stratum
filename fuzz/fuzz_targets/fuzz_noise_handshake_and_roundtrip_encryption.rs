@@ -38,7 +38,7 @@ enum PeerMode {
 struct FuzzInput {
     // Controls which authority public key the initiator pins
     peer_mode: PeerMode,
-    // Certificate validity duration in seconds (passed to responder)
+    // Seconds the certificate is valid on each side of the signing time (passed to responder)
     cert_validity: u32,
     // Message payload to encrypt and decrypt (fuzzed data)
     message: Vec<u8>,
