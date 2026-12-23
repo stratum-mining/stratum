@@ -28,10 +28,11 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 /// Calculates the mining target threshold for a mining device based on its hashrate (H/s) and
 /// desired share frequency (shares/min).
 ///
-/// Determines the maximum hash value (target), in big endian, that a mining device can produce to
-/// find a valid share. The target is derived from the miner's hashrate and the expected number of
-/// shares per minute, aligning the miner's workload with the upstream's (e.g. pool's) share
-/// frequency requirements.
+/// Determines the maximum hash value (target) that a mining device can produce to find a valid
+/// share. The target is returned as a [`Target`], whose little endian bytes
+/// ([`Target::to_le_bytes`]) are what a [`U256`](binary_sv2::U256) in a message carries. The target
+/// is derived from the miner's hashrate and the expected number of shares per minute, aligning the
+/// miner's workload with the upstream's (e.g. pool's) share frequency requirements.
 ///
 /// Typically used during connection setup to assign a starting target based on the mining device's
 /// reported hashrate and to recalculate during runtime when a mining device's hashrate changes,
@@ -153,7 +154,11 @@ pub enum InputError {
 }
 
 /// Calculates the hashrate (H/s) required to produce a specific number of shares per minute for a
-/// given mining target (big endian).
+/// given mining target.
+///
+/// The bytes of `target` are taken in little endian order, which is how a
+/// [`U256`](binary_sv2::U256) in a message carries them (the same as [`Target::to_le_bytes`]
+/// returns), not big endian.
 ///
 /// It is the inverse of [`hash_rate_to_target`], enabling backward calculations to estimate a
 /// mining device's performance from its submitted shares.
