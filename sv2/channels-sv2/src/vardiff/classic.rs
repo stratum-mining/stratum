@@ -78,9 +78,12 @@ impl Vardiff for VardiffState {
         self.timestamp_of_last_update = timestamp_of_last_update;
     }
 
-    /// Increments the share counter by one.
+    /// Increments the share counter by one, stopping at `u32::MAX`.
+    ///
+    /// Wrapping to 0 would make `try_vardiff` read a share rate of zero for the
+    /// window, and in a build with overflow checks `+= 1` panics.
     fn increment_shares_since_last_update(&mut self) {
-        self.shares_since_last_update += 1;
+        self.shares_since_last_update = self.shares_since_last_update.saturating_add(1);
     }
 
     /// Resets the share counter and updates the timestamp to now.
