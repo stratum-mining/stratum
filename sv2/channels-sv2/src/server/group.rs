@@ -41,6 +41,7 @@ use crate::{
             job_store::{JobStore, MAX_PAST_JOBS},
             PrebuiltJob,
         },
+        FirstItems, MAX_DEBUG_ITEMS,
     },
 };
 use bitcoin::transaction::TxOut;
@@ -64,7 +65,8 @@ use tracing::warn;
 /// - the group channel's past jobs
 /// - the group channel's stale jobs
 /// - the group channel's share validation state
-#[derive(Debug)]
+///
+/// `Debug` lists at most 16 channel IDs.
 pub struct GroupChannel {
     group_channel_id: u32,
     channel_ids: HashSet<u32>,
@@ -72,6 +74,22 @@ pub struct GroupChannel {
     job_store: JobStore<ExtendedJob>,
     chain_tip: Option<ChainTip>,
     full_extranonce_size: usize,
+}
+
+impl core::fmt::Debug for GroupChannel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GroupChannel")
+            .field("group_channel_id", &self.group_channel_id)
+            .field(
+                "channel_ids",
+                &FirstItems(self.channel_ids.iter(), MAX_DEBUG_ITEMS),
+            )
+            .field("job_factory", &self.job_factory)
+            .field("job_store", &self.job_store)
+            .field("chain_tip", &self.chain_tip)
+            .field("full_extranonce_size", &self.full_extranonce_size)
+            .finish()
+    }
 }
 
 impl GroupChannel {
@@ -1391,5 +1409,68 @@ mod tests {
             ))
         ));
         assert!(group_channel.get_future_job(1).is_none());
+    }
+
+    // The largest `coinbase_tx_outputs` of a template an extended job is built from, as one
+    // output whose script fills the field and as the most outputs that fit, each with its
+    // `coinbase_tx_outputs_count`. The job's `coinbase_tx_suffix` is a `B064K` as well, and
+    // holds the field between the input sequence, the output count and the locktime.
+    fn largest_coinbase_tx_outputs() -> [(u32, Vec<u8>); 2] {
+        // the input sequence, a one-byte output count and the locktime take 9 bytes
+        let max_len = u16::MAX as usize - 9;
+
+        // the value and the script length take 11 bytes
+        let mut one_script = vec![0, 0, 0, 0, 0, 0, 0, 0, 0xfd];
+        one_script.extend_from_slice(&((max_len - 11) as u16).to_le_bytes());
+        one_script.resize(max_len, 0x51);
+
+        // the output count takes 2 bytes more, an output with an empty script 9
+        let count = (max_len - 2) / 9;
+
+        [(1, one_script), (count as u32, vec![0; count * 9])]
+    }
+
+    #[test]
+    fn test_group_channel_debug_output_is_bounded() {
+        // the active job, MAX_FUTURE_JOBS future jobs and more channels than are listed
+        for (coinbase_tx_outputs_count, coinbase_tx_outputs) in largest_coinbase_tx_outputs() {
+            let mut group_channel = GroupChannel::new(1, 32, true, None, None).unwrap();
+            group_channel.set_chain_tip(ChainTip::new([0; 32].into(), 545259519, 1745596910));
+            for template_id in 0..=MAX_FUTURE_JOBS as u64 {
+                let template = NewTemplate {
+                    template_id,
+                    future_template: template_id > 0,
+                    version: 536870912,
+                    coinbase_tx_version: 2,
+                    coinbase_prefix: vec![82, 0].try_into().unwrap(),
+                    coinbase_tx_input_sequence: 4294967295,
+                    coinbase_tx_value_remaining: 0,
+                    coinbase_tx_outputs_count,
+                    coinbase_tx_outputs: coinbase_tx_outputs.clone().try_into().unwrap(),
+                    coinbase_tx_locktime: 0,
+                    merkle_path: vec![].try_into().unwrap(),
+                };
+                group_channel.on_new_template(template, vec![]).unwrap();
+            }
+            for channel_id in 0..100 {
+                group_channel.add_channel_id(channel_id, 32).unwrap();
+            }
+            let rendered = format!("{group_channel:?}");
+            assert!(rendered.len() < 128 * 1024, "{}", rendered.len());
+            // 100 channels: 16 are listed
+            assert_eq!(rendered.matches("…<truncated 84 items>").count(), 1);
+        }
+
+        // short fields are printed in full
+        let mut group_channel = GroupChannel::new(1, 32, true, None, None).unwrap();
+        group_channel.add_channel_id(7, 32).unwrap();
+        assert_eq!(
+            format!("{group_channel:?}"),
+            format!(
+                "GroupChannel {{ group_channel_id: 1, channel_ids: [7], job_factory: {:?}, \
+                 job_store: {:?}, chain_tip: None, full_extranonce_size: 32 }}",
+                group_channel.job_factory, group_channel.job_store,
+            )
+        );
     }
 }
