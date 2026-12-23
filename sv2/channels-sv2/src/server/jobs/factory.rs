@@ -175,9 +175,9 @@ impl JobFactory {
         full_extranonce_size: usize,
     ) -> usize {
         coinbase_prefix_size
-            + self.pool_miner_tag_size()
-            + 1 // OP_PUSHBYTES opcode for the extranonce
-            + full_extranonce_size
+            .saturating_add(self.pool_miner_tag_size())
+            .saturating_add(1) // OP_PUSHBYTES opcode for the extranonce
+            .saturating_add(full_extranonce_size)
     }
 
     /// Returns whether the coinbase `scriptSig` assembled by this factory fits within
@@ -630,7 +630,7 @@ impl JobFactory {
         // oversized prefix would otherwise yield a consensus-invalid coinbase, and past 252 bytes
         // it would also break the one-byte CompactSize assumption the prefix/suffix split indexes
         // rely on, silently mis-slicing the coinbase.
-        if m.coinbase_prefix.len() + full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
+        if m.coinbase_prefix.len().saturating_add(full_extranonce_size) > MAX_SCRIPT_SIG_SIZE {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
         }
 
