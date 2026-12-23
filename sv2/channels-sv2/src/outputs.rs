@@ -10,8 +10,10 @@ pub struct OutputsDeserializationError;
 
 /// Deserializes a vector of serialized outputs into a vector of `TxOut`s.
 ///
-/// Only to be used for deserializing outputs from a `NewTemplate` message, as it asserts the
-/// expected number of outputs.
+/// Only to be used for deserializing outputs from a `NewTemplate` message, as it expects a given
+/// number of outputs: it decodes exactly `coinbase_tx_outputs_count` outputs and fails if the
+/// buffer holds fewer. Any bytes after the last expected output are ignored, so a buffer with more
+/// outputs than the count, or with other trailing bytes, is accepted.
 ///
 /// Not suitable for deserializing outputs from a `SetCustomMiningJob` message or
 /// `AllocateMiningJobToken.Success`.
