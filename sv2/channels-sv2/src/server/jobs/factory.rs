@@ -175,9 +175,9 @@ impl JobFactory {
         full_extranonce_size: usize,
     ) -> usize {
         coinbase_prefix_size
-            + self.pool_miner_tag_size()
-            + 1 // OP_PUSHBYTES opcode for the extranonce
-            + full_extranonce_size
+            .saturating_add(self.pool_miner_tag_size())
+            .saturating_add(1) // OP_PUSHBYTES opcode for the extranonce
+            .saturating_add(full_extranonce_size)
     }
 
     /// Returns whether the coinbase `scriptSig` assembled by this factory fits within
@@ -572,6 +572,9 @@ impl JobFactory {
     /// Returns [`JobFactoryError::InvalidPrebuiltCoinbase`] if the bytes around a slot of
     /// `full_extranonce_size` zero bytes do not deserialize as a coinbase transaction: the job's
     /// merkle root could not be computed from them, see [`merkle_root_from_path`].
+    ///
+    /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if `full_extranonce_size` alone exceeds
+    /// [`MAX_SCRIPT_SIG_SIZE`].
     pub fn new_extended_job_from_prebuilt_job(
         &mut self,
         channel_id: u32,
@@ -579,6 +582,10 @@ impl JobFactory {
         job: PrebuiltJob,
         full_extranonce_size: usize,
     ) -> Result<ExtendedJob, JobFactoryError> {
+        if full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
+            return Err(JobFactoryError::ScriptSigSizeTooLarge);
+        }
+
         // the same deserialization share validation (extended) and job creation (standard) run
         // on the bytes, so bytes that cannot serve a job are refused before any channel state
         // is touched
@@ -630,7 +637,7 @@ impl JobFactory {
         // oversized prefix would otherwise yield a consensus-invalid coinbase, and past 252 bytes
         // it would also break the one-byte CompactSize assumption the prefix/suffix split indexes
         // rely on, silently mis-slicing the coinbase.
-        if m.coinbase_prefix.len() + full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
+        if m.coinbase_prefix.len().saturating_add(full_extranonce_size) > MAX_SCRIPT_SIG_SIZE {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
         }
 
@@ -1154,7 +1161,7 @@ mod tests {
         let job_factory = JobFactory::new(true, Some("x".repeat(52)), None);
         let chain_tip = ChainTip::new([0u8; 32].into(), 503543726, 1746839905);
 
-        let new_custom_job = |coinbase_prefix_len: usize| {
+        let new_custom_job = |coinbase_prefix_len: usize, full_extranonce_size: usize| {
             job_factory.new_custom_job(
                 1,
                 1,
@@ -1162,19 +1169,26 @@ mod tests {
                 chain_tip.clone(),
                 template_with_coinbase_prefix(vec![0xab; coinbase_prefix_len]),
                 coinbase_reward_outputs(),
-                32,
+                full_extranonce_size,
             )
         };
 
         // a spec-compliant 8 byte coinbase_prefix fits exactly
-        assert!(new_custom_job(MAX_COINBASE_PREFIX_SIZE).is_ok());
+        assert!(new_custom_job(MAX_COINBASE_PREFIX_SIZE, 32).is_ok());
 
         // one byte over must be rejected here, so the Job Declarator Client fails locally rather
         // than having the pool reject the `SetCustomMiningJob` it just sent
         assert!(matches!(
-            new_custom_job(MAX_COINBASE_PREFIX_SIZE + 1).unwrap_err(),
+            new_custom_job(MAX_COINBASE_PREFIX_SIZE + 1, 32).unwrap_err(),
             JobFactoryError::ScriptSigSizeTooLarge
         ));
+
+        for size in [1 << 31, usize::MAX - 30, usize::MAX - 10, usize::MAX] {
+            assert!(matches!(
+                new_custom_job(MAX_COINBASE_PREFIX_SIZE, size),
+                Err(JobFactoryError::ScriptSigSizeTooLarge)
+            ));
+        }
     }
 
     #[test]
@@ -1317,6 +1331,13 @@ mod tests {
             job_factory.new_extended_job_from_prebuilt_job(3, vec![0], junk, 32),
             Err(JobFactoryError::InvalidPrebuiltCoinbase)
         ));
+
+        for size in [usize::MAX, MAX_SCRIPT_SIG_SIZE + 1] {
+            assert!(matches!(
+                job_factory.new_extended_job_from_prebuilt_job(3, vec![0], job.clone(), size),
+                Err(JobFactoryError::ScriptSigSizeTooLarge)
+            ));
+        }
 
         let extended_job = job_factory
             .new_extended_job_from_prebuilt_job(3, vec![0], job.clone(), 32)
