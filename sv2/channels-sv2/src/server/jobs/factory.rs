@@ -1154,7 +1154,7 @@ mod tests {
         let job_factory = JobFactory::new(true, Some("x".repeat(52)), None);
         let chain_tip = ChainTip::new([0u8; 32].into(), 503543726, 1746839905);
 
-        let new_custom_job = |coinbase_prefix_len: usize| {
+        let new_custom_job = |coinbase_prefix_len: usize, full_extranonce_size: usize| {
             job_factory.new_custom_job(
                 1,
                 1,
@@ -1162,19 +1162,26 @@ mod tests {
                 chain_tip.clone(),
                 template_with_coinbase_prefix(vec![0xab; coinbase_prefix_len]),
                 coinbase_reward_outputs(),
-                32,
+                full_extranonce_size,
             )
         };
 
         // a spec-compliant 8 byte coinbase_prefix fits exactly
-        assert!(new_custom_job(MAX_COINBASE_PREFIX_SIZE).is_ok());
+        assert!(new_custom_job(MAX_COINBASE_PREFIX_SIZE, 32).is_ok());
 
         // one byte over must be rejected here, so the Job Declarator Client fails locally rather
         // than having the pool reject the `SetCustomMiningJob` it just sent
         assert!(matches!(
-            new_custom_job(MAX_COINBASE_PREFIX_SIZE + 1).unwrap_err(),
+            new_custom_job(MAX_COINBASE_PREFIX_SIZE + 1, 32).unwrap_err(),
             JobFactoryError::ScriptSigSizeTooLarge
         ));
+
+        for size in [1 << 31, usize::MAX - 30, usize::MAX - 10, usize::MAX] {
+            assert!(matches!(
+                new_custom_job(MAX_COINBASE_PREFIX_SIZE, size),
+                Err(JobFactoryError::ScriptSigSizeTooLarge)
+            ));
+        }
     }
 
     #[test]
