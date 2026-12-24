@@ -13,7 +13,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::Job;
-use crate::extranonce_manager::{prefix::RetiredExtranoncePrefixes, ExtranoncePrefix};
+use crate::{
+    extranonce_manager::{prefix::RetiredExtranoncePrefixes, ExtranoncePrefix},
+    server::{FirstItems, MAX_DEBUG_JOBS},
+};
 
 /// Maximum number of future jobs a server channel retains while waiting for their activation.
 ///
@@ -52,7 +55,6 @@ pub(crate) const MAX_PAST_JOBS: usize = 16;
 /// dropped namesake is validated against the live job, as the store cannot tell the two apart.
 /// A job installed or retiring under the ID of a past job replaces that one likewise: share
 /// validation resolves the active job first, so the namesake would never be reached.
-#[derive(Debug)]
 pub(crate) struct JobStore<T: Job> {
     future_template_to_job_id: HashMap<u64, u32>,
     // Future job IDs ordered by receipt, oldest at the front and newest at the back.
@@ -74,6 +76,36 @@ pub(crate) struct JobStore<T: Job> {
     // Cap on `past_jobs` under the current chain tip. Nonzero by construction: channel
     // constructors resolve `None`/`Some(0)` to `MAX_PAST_JOBS` before reaching here.
     max_past_jobs: usize,
+}
+
+impl<T: Job + core::fmt::Debug> core::fmt::Debug for JobStore<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the future collections hold at most `MAX_FUTURE_JOBS` entries; the others grow with
+        // `max_past_jobs`, so only their first items are listed
+        f.debug_struct("JobStore")
+            .field("future_template_to_job_id", &self.future_template_to_job_id)
+            .field("future_job_order", &self.future_job_order)
+            .field("future_jobs", &self.future_jobs)
+            .field("active_job", &self.active_job)
+            .field(
+                "past_jobs",
+                &FirstItems(self.past_jobs.iter(), MAX_DEBUG_JOBS),
+            )
+            .field(
+                "past_job_order",
+                &FirstItems(self.past_job_order.iter(), MAX_DEBUG_JOBS),
+            )
+            .field(
+                "stale_jobs",
+                &FirstItems(self.stale_jobs.iter(), MAX_DEBUG_JOBS),
+            )
+            .field(
+                "retired_extranonce_prefixes",
+                &FirstItems(self.retired_extranonce_prefixes.iter(), MAX_DEBUG_JOBS),
+            )
+            .field("max_past_jobs", &self.max_past_jobs)
+            .finish()
+    }
 }
 
 impl<T: Job> JobStore<T> {
@@ -388,6 +420,7 @@ mod tests {
     use super::*;
     use crate::extranonce_manager::ExtranonceAllocator;
 
+    #[derive(Debug)]
     struct DummyJob {
         job_id: u32,
     }
@@ -494,6 +527,7 @@ mod tests {
         );
     }
 
+    #[derive(Debug)]
     struct PrefixedJob {
         job_id: u32,
         prefix: Vec<u8>,
@@ -539,6 +573,84 @@ mod tests {
         assert_eq!(
             store.get_active_job().map(|job| job.get_job_id()),
             Some(future_job_id)
+        );
+    }
+
+    #[test]
+    fn debug_output_lists_the_jobs_of_a_default_store_and_no_more() {
+        // the default cap: the active job and its past jobs are all listed, also once stale
+        let mut store = JobStore::new(MAX_PAST_JOBS);
+        for job_id in 0..=MAX_PAST_JOBS as u32 {
+            store.add_active_job(DummyJob { job_id });
+        }
+        let rendered = format!("{store:?}");
+        assert_eq!(rendered.matches("DummyJob").count(), MAX_PAST_JOBS + 1);
+        assert!(!rendered.contains("truncated"), "{rendered}");
+        store.deactivate_job();
+        store.mark_past_jobs_as_stale();
+        let rendered = format!("{store:?}");
+        assert_eq!(rendered.matches("DummyJob").count(), MAX_PAST_JOBS + 1);
+        assert!(!rendered.contains("truncated"), "{rendered}");
+
+        // a larger cap: MAX_PAST_JOBS + 1 of the past jobs are listed, next to the active job
+        let mut store = JobStore::new(MAX_PAST_JOBS + 4);
+        for job_id in 0..=MAX_PAST_JOBS as u32 + 4 {
+            store.add_active_job(DummyJob { job_id });
+        }
+        let rendered = format!("{store:?}");
+        assert_eq!(rendered.matches("DummyJob").count(), MAX_PAST_JOBS + 2);
+        assert_eq!(rendered.matches("…<truncated 3 items>").count(), 2);
+        assert!(
+            rendered.contains(
+                "past_job_order: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, \
+                 …<truncated 3 items>]"
+            ),
+            "{rendered}"
+        );
+
+        // the active job goes stale with the past jobs
+        store.deactivate_job();
+        store.mark_past_jobs_as_stale();
+        let rendered = format!("{store:?}");
+        assert_eq!(rendered.matches("DummyJob").count(), MAX_PAST_JOBS + 1);
+        assert!(
+            rendered.contains("…<truncated 4 items>], retired_extranonce_prefixes: []"),
+            "{rendered}"
+        );
+
+        // one retired extranonce prefix more than is listed, each one still used by a job
+        let mut store = JobStore::new(MAX_PAST_JOBS + 4);
+        let mut allocator = ExtranonceAllocator::new(vec![], 1, 32, 0, [0; 16]).unwrap();
+        for job_id in 0..MAX_PAST_JOBS as u32 + 2 {
+            let prefix = allocator.allocate_extended(0).unwrap();
+            store.add_active_job(PrefixedJob {
+                job_id,
+                prefix: prefix.as_bytes().to_vec(),
+            });
+            store.retire_extranonce_prefix(prefix.into());
+        }
+        let rendered = format!("{store:?}");
+        assert_eq!(
+            rendered.matches("ExtranoncePrefix {").count(),
+            MAX_PAST_JOBS + 1
+        );
+        assert!(
+            rendered.contains("…<truncated 1 items>], max_past_jobs: 20 }"),
+            "{rendered}"
+        );
+
+        // short fields are printed in full
+        let mut store = JobStore::new(20);
+        store.add_future_job(Some(7), DummyJob { job_id: 100 });
+        store.add_active_job(DummyJob { job_id: 0 });
+        store.add_active_job(DummyJob { job_id: 1 });
+        assert_eq!(
+            format!("{store:?}"),
+            "JobStore { future_template_to_job_id: {7: 100}, future_job_order: [100], \
+             future_jobs: {100: DummyJob { job_id: 100 }}, \
+             active_job: Some(DummyJob { job_id: 1 }), \
+             past_jobs: [(0, DummyJob { job_id: 0 })], past_job_order: [0], stale_jobs: [], \
+             retired_extranonce_prefixes: [], max_past_jobs: 20 }"
         );
     }
 

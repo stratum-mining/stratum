@@ -47,6 +47,7 @@ use crate::{
             PrebuiltJob,
         },
         share_accounting::{ShareAccounting, ShareValidationError, ShareValidationResult},
+        FirstItems, MAX_DEBUG_JOBS,
     },
     target::{bytes_to_hex, hash_rate_to_target, u256_to_block_hash},
     MAX_EXTRANONCE_LEN, MAX_FUTURE_BLOCK_TIME, VERSION_ROLLING_MASK,
@@ -91,7 +92,10 @@ use tracing::{debug, warn};
 /// - the channel's expected share per minute
 /// - the channel's job factory
 /// - the channel's chain tip
-#[derive(Debug)]
+///
+/// `Debug` lists at most 17 job targets, past jobs and stale jobs, which is all of them for a
+/// channel with the default `max_past_jobs`. It lists at most 16 of the accepted share hashes of
+/// each `prev_hash`.
 pub struct StandardChannel {
     pub channel_id: u32,
     user_identity: String,
@@ -108,6 +112,31 @@ pub struct StandardChannel {
     job_store: JobStore<StandardJob>,
     job_factory: JobFactory,
     chain_tip: Option<ChainTip>,
+}
+
+impl core::fmt::Debug for StandardChannel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StandardChannel")
+            .field("channel_id", &self.channel_id)
+            .field("user_identity", &self.user_identity)
+            .field("extranonce_prefix", &self.extranonce_prefix)
+            .field("requested_max_target", &self.requested_max_target)
+            .field("target", &self.target)
+            .field("hashrate_target", &self.hashrate_target)
+            .field("upstream_target", &self.upstream_target)
+            .field(
+                "job_id_to_target",
+                &FirstItems(self.job_id_to_target.iter(), MAX_DEBUG_JOBS),
+            )
+            .field("nominal_hashrate", &self.nominal_hashrate)
+            .field("stable_hashrate", &self.stable_hashrate)
+            .field("share_accounting", &self.share_accounting)
+            .field("expected_share_per_minute", &self.expected_share_per_minute)
+            .field("job_store", &self.job_store)
+            .field("job_factory", &self.job_factory)
+            .field("chain_tip", &self.chain_tip)
+            .finish()
+    }
 }
 
 impl StandardChannel {
@@ -1147,11 +1176,15 @@ mod tests {
             share_accounting::{ShareValidationError, ShareValidationResult},
             standard::StandardChannel,
         },
+        target::bytes_to_hex,
         MAX_EXTRANONCE_LEN, MAX_SCRIPT_SIG_SIZE,
     };
     use binary_sv2::Sv2OptionOwned as Sv2Option;
     use bitcoin::{
-        consensus::deserialize, transaction::TxOut, Amount, ScriptBuf, Target, Transaction,
+        consensus::deserialize,
+        hashes::{sha256d::Hash, Hash as _},
+        transaction::TxOut,
+        Amount, ScriptBuf, Target, Transaction,
     };
     use mining_sv2::{
         NewMiningJobOwned as NewMiningJob, SubmitSharesStandardOwned,
@@ -4880,5 +4913,152 @@ mod tests {
                 Ok(ShareValidationResult::Valid(_))
             ));
         }
+    }
+
+    // The largest `coinbase_tx_outputs` of a template, as one output whose script fills the
+    // `B064K` and as the most outputs that fit, each with its `coinbase_tx_outputs_count`.
+    fn largest_coinbase_tx_outputs() -> [(u32, Vec<u8>); 2] {
+        let max_len = u16::MAX as usize;
+
+        // the value and the script length take 11 bytes
+        let mut one_script = vec![0, 0, 0, 0, 0, 0, 0, 0, 0xfd];
+        one_script.extend_from_slice(&((max_len - 11) as u16).to_le_bytes());
+        one_script.resize(max_len, 0x51);
+
+        // an output with an empty script takes 9 bytes
+        let count = max_len / 9;
+
+        [(1, one_script), (count as u32, vec![0; count * 9])]
+    }
+
+    fn channel_with_template_jobs(
+        coinbase_tx_outputs_count: u32,
+        coinbase_tx_outputs: &[u8],
+        jobs: usize,
+        max_past_jobs: Option<usize>,
+    ) -> StandardChannel {
+        let mut channel = StandardChannel::new(
+            1,
+            "user_identity".to_string(),
+            ExtranoncePrefix::from_wire(vec![0xab; 32]).unwrap(),
+            Target::from_le_bytes([0xff; 32]),
+            1.0,
+            100,
+            1.0,
+            None,
+            None,
+            max_past_jobs,
+        )
+        .unwrap();
+        channel.set_chain_tip(ChainTip::new([0; 32].into(), 545259519, 1745596910));
+        for template_id in 0..jobs as u64 {
+            let template = NewTemplate {
+                template_id,
+                future_template: false,
+                version: 536870912,
+                coinbase_tx_version: 2,
+                coinbase_prefix: vec![82, 0].try_into().unwrap(),
+                coinbase_tx_input_sequence: 4294967295,
+                coinbase_tx_value_remaining: 0,
+                coinbase_tx_outputs_count,
+                coinbase_tx_outputs: coinbase_tx_outputs.to_vec().try_into().unwrap(),
+                coinbase_tx_locktime: 0,
+                merkle_path: vec![].try_into().unwrap(),
+            };
+            channel.on_new_template(template, vec![]).unwrap();
+        }
+        channel
+    }
+
+    #[test]
+    fn test_standard_job_debug_output_is_bounded() {
+        for (count, coinbase_tx_outputs) in largest_coinbase_tx_outputs() {
+            let channel = channel_with_template_jobs(count, &coinbase_tx_outputs, 1, None);
+            let rendered = format!("{:?}", channel.get_active_job().unwrap());
+            assert!(rendered.len() < 8 * 1024, "{}", rendered.len());
+        }
+
+        // short fields are printed in full
+        let channel = channel_with_template_jobs(1, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0x51], 1, None);
+        let job = channel.get_active_job().unwrap();
+        let output = &job.get_coinbase_outputs()[0];
+        assert_eq!(
+            format!("{job:?}"),
+            format!(
+                "StandardJob {{ origin: {:?}, extranonce_prefix: {}, coinbase_outputs: \
+                 [TxOut {{ value: {:?}, script_pubkey: {} }}], coinbase_tx_prefix: {}, \
+                 coinbase_tx_suffix: {}, job_message: {:?} }}",
+                job.get_origin(),
+                bytes_to_hex(job.get_extranonce_prefix()),
+                output.value,
+                bytes_to_hex(output.script_pubkey.as_bytes()),
+                bytes_to_hex(job.get_coinbase_tx_prefix()),
+                bytes_to_hex(job.get_coinbase_tx_suffix()),
+                job.get_job_message(),
+            )
+        );
+    }
+
+    #[test]
+    fn test_standard_channel_debug_output_is_bounded() {
+        // what a channel holds by default, the active job and MAX_PAST_JOBS past jobs, and more
+        // accepted shares than are listed
+        for (count, coinbase_tx_outputs) in largest_coinbase_tx_outputs() {
+            let mut channel =
+                channel_with_template_jobs(count, &coinbase_tx_outputs, MAX_PAST_JOBS + 1, None);
+            for sequence_number in 0..100u32 {
+                let mut share_hash = [0; 32];
+                share_hash[..4].copy_from_slice(&sequence_number.to_le_bytes());
+                channel.share_accounting.update_share_accounting(
+                    1.0,
+                    sequence_number,
+                    Hash::from_byte_array(share_hash),
+                );
+            }
+            let rendered = format!("{channel:?}");
+            assert!(rendered.len() < 128 * 1024, "{}", rendered.len());
+            // the three targets of the channel and the target of every job
+            assert_eq!(rendered.matches("Target(").count(), 3 + MAX_PAST_JOBS + 1);
+        }
+
+        let short_outputs = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0x51];
+
+        // a channel that keeps three past jobs more lists no more targets, and says so
+        let channel = channel_with_template_jobs(
+            1,
+            &short_outputs,
+            MAX_PAST_JOBS + 4,
+            Some(MAX_PAST_JOBS + 3),
+        );
+        let rendered = format!("{channel:?}");
+        assert_eq!(rendered.matches("Target(").count(), 3 + MAX_PAST_JOBS + 1);
+        assert!(
+            rendered.contains("…<truncated 3 items>], nominal_hashrate: "),
+            "{rendered}"
+        );
+
+        // short fields are printed in full
+        let channel = channel_with_template_jobs(1, &short_outputs, 1, None);
+        assert_eq!(
+            format!("{channel:?}"),
+            format!(
+                "StandardChannel {{ channel_id: 1, user_identity: \"user_identity\", \
+                 extranonce_prefix: {:?}, requested_max_target: {:?}, target: {:?}, \
+                 hashrate_target: {:?}, upstream_target: None, \
+                 job_id_to_target: [(1, {:?})], nominal_hashrate: 1.0, \
+                 stable_hashrate: false, share_accounting: {:?}, \
+                 expected_share_per_minute: 1.0, job_store: {:?}, job_factory: {:?}, \
+                 chain_tip: {:?} }}",
+                channel.extranonce_prefix,
+                channel.requested_max_target,
+                channel.target,
+                channel.hashrate_target,
+                channel.target,
+                channel.share_accounting,
+                channel.job_store,
+                channel.job_factory,
+                channel.chain_tip,
+            )
+        );
     }
 }

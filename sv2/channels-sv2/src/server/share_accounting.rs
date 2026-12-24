@@ -19,6 +19,7 @@
 //! issue `SubmitShares.Success` or `SubmitShares.Error` messages. Not intended for use by mining
 //! clients.
 
+use crate::server::{FirstItems, HexPrefix, MAX_DEBUG_ITEMS};
 use binary_sv2::U256Owned;
 use bitcoin::hashes::sha256d::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,7 +35,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 ///   job this is `coinbase_tx_prefix || extranonce || coinbase_tx_suffix` as handed over, without
 ///   the BIP141 data a SegWit block needs; see
 ///   [`PrebuiltJob`](crate::server::jobs::PrebuiltJob).
-#[derive(Debug)]
+///
+/// `Debug` prints the coinbase as hex, cut down to its first 255 bytes.
 pub enum ShareValidationResult {
     /// The share is valid and accepted.
     Valid(Hash),
@@ -46,6 +48,20 @@ pub enum ShareValidationResult {
     ///   `coinbase_tx_prefix || extranonce || coinbase_tx_suffix` as handed over, without the
     ///   BIP141 data a SegWit block needs; see [`PrebuiltJob`](crate::server::jobs::PrebuiltJob).
     BlockFound(Hash, Option<u64>, Vec<u8>),
+}
+
+impl core::fmt::Debug for ShareValidationResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Valid(share_hash) => f.debug_tuple("Valid").field(share_hash).finish(),
+            Self::BlockFound(share_hash, template_id, coinbase) => f
+                .debug_tuple("BlockFound")
+                .field(share_hash)
+                .field(template_id)
+                .field(&HexPrefix(coinbase))
+                .finish(),
+        }
+    }
 }
 
 /// The error variants that can occur during share validation.
@@ -89,7 +105,9 @@ pub enum ShareValidationError {
 ///
 /// This struct manages per-channel share statistics, batch acknowledgment, duplicate detection,
 /// rejected-share accounting, and difficulty tracking. Only meant for usage on Mining Servers.
-#[derive(Clone, Debug)]
+///
+/// `Debug` lists at most 16 of the accepted share hashes of each `prev_hash`.
+#[derive(Clone)]
 pub struct ShareAccounting {
     last_share_sequence_number: u32,
     shares_accepted: u32,
@@ -108,6 +126,42 @@ pub struct ShareAccounting {
     seen_shares_budget: usize,
     best_diff: f64,
     blocks_found: u32,
+}
+
+impl core::fmt::Debug for ShareAccounting {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // one entry per `prev_hash` the channel left, at most `PAST_PREV_HASHES`: only the hashes
+        // of each are cut
+        let past_seen_shares = self
+            .past_seen_shares
+            .iter()
+            .map(|(prev_hash, hashes)| (prev_hash, FirstItems(hashes.iter(), MAX_DEBUG_ITEMS)));
+        f.debug_struct("ShareAccounting")
+            .field(
+                "last_share_sequence_number",
+                &self.last_share_sequence_number,
+            )
+            .field("shares_accepted", &self.shares_accepted)
+            .field("rejected_shares", &self.rejected_shares)
+            .field("share_work_sum", &self.share_work_sum)
+            .field("last_batch_accepted", &self.last_batch_accepted)
+            .field("last_batch_work_sum", &self.last_batch_work_sum)
+            .field("batch_acknowledged", &self.batch_acknowledged)
+            .field("share_batch_size", &self.share_batch_size)
+            .field(
+                "seen_shares",
+                &FirstItems(self.seen_shares.iter(), MAX_DEBUG_ITEMS),
+            )
+            .field("prev_hash", &self.prev_hash)
+            .field(
+                "past_seen_shares",
+                &FirstItems(past_seen_shares, MAX_DEBUG_ITEMS),
+            )
+            .field("seen_shares_budget", &self.seen_shares_budget)
+            .field("best_diff", &self.best_diff)
+            .field("blocks_found", &self.blocks_found)
+            .finish()
+    }
 }
 
 impl ShareAccounting {
@@ -611,5 +665,69 @@ mod tests {
         assert!(accounting.is_share_seen(hash(1)));
         accounting.set_prev_hash(tip(0));
         assert!(!accounting.is_share_seen(hash(0)));
+    }
+
+    #[test]
+    fn debug_output_lists_at_most_sixteen_seen_shares() {
+        fn hash(i: u32) -> bitcoin::hashes::sha256d::Hash {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            <bitcoin::hashes::sha256d::Hash as bitcoin::hashes::Hash>::from_slice(&bytes).unwrap()
+        }
+        let tip = |i: u8| -> binary_sv2::U256Owned { [i; 32].into() };
+        let listed = |rendered: &str| {
+            (0..17)
+                .filter(|i| rendered.contains(&format!("{:?}", hash(*i))))
+                .count()
+        };
+
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        accounting.set_prev_hash(tip(1));
+        for i in 0..16 {
+            accounting.update_share_accounting(1.0, i, hash(i));
+        }
+        let rendered = format!("{accounting:?}");
+        assert_eq!(listed(&rendered), 16);
+        assert!(!rendered.contains("truncated"), "{rendered}");
+
+        accounting.update_share_accounting(1.0, 16, hash(16));
+        let rendered = format!("{accounting:?}");
+        assert_eq!(listed(&rendered), 16);
+        assert!(
+            rendered.contains("…<truncated 1 items>], prev_hash: "),
+            "{rendered}"
+        );
+
+        // the hashes kept for a prev_hash the channel left are listed the same way
+        accounting.set_prev_hash(tip(2));
+        let rendered = format!("{accounting:?}");
+        assert_eq!(listed(&rendered), 16);
+        assert!(
+            rendered.contains("…<truncated 1 items>])], seen_shares_budget: "),
+            "{rendered}"
+        );
+
+        // short fields are printed in full
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        accounting.increment_rejected_shares("duplicate-share");
+        accounting.set_prev_hash(tip(1));
+        accounting.update_share_accounting(1.0, 0, hash(0));
+        accounting.set_prev_hash(tip(2));
+        accounting.update_share_accounting(1.0, 1, hash(1));
+        assert_eq!(
+            format!("{accounting:?}"),
+            format!(
+                "ShareAccounting {{ last_share_sequence_number: 1, shares_accepted: 2, \
+                 rejected_shares: {{\"duplicate-share\": 1}}, share_work_sum: 2.0, \
+                 last_batch_accepted: 2, last_batch_work_sum: 2.0, batch_acknowledged: false, \
+                 share_batch_size: 10, seen_shares: [{:?}], prev_hash: Some({:?}), \
+                 past_seen_shares: [({:?}, [{:?}])], seen_shares_budget: 1200, \
+                 best_diff: 0.0, blocks_found: 0 }}",
+                hash(1),
+                tip(2),
+                tip(1),
+                hash(0),
+            )
+        );
     }
 }
