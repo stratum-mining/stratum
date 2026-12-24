@@ -175,7 +175,9 @@ impl Initiator {
             n: 0,
             ck: [0; 32],
             h: [0; 32],
-            e: Self::generate_key_with_rng(rng),
+            // The public key keeps the parity it is drawn with: the last bit of the encoding
+            // `step_0` sends is that parity, and it has to look random.
+            e: Keypair::new(&Secp256k1::new(), rng),
             responder_authority_pk: pk,
         };
         self_.initialize_self();
