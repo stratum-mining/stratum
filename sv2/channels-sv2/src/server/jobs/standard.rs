@@ -24,7 +24,10 @@
 use crate::{
     merkle_root::merkle_root_from_path,
     outputs::deserialize_template_outputs,
-    server::jobs::{error::StandardJobError, extended::ExtendedJob, Job, JobOrigin},
+    server::jobs::{
+        error::StandardJobError, extended::ExtendedJob, tx_outs_heap_bytes, Job, JobOrigin,
+        MeasuredJob,
+    },
 };
 use binary_sv2::{Sv2OptionOwned, U256Owned};
 use bitcoin::transaction::TxOut;
@@ -68,6 +71,18 @@ impl Job for StandardJob {
     /// Activates the job by setting the `ntime_start` field.
     fn activate(&mut self, ntime_start: u32) {
         self.activate(ntime_start);
+    }
+}
+
+impl MeasuredJob for StandardJob {
+    fn memory_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + self.origin.heap_bytes()
+            + self.extranonce_prefix.capacity()
+            + tx_outs_heap_bytes(&self.coinbase_outputs, self.coinbase_outputs.capacity())
+            + self.coinbase_tx_prefix.capacity()
+            + self.coinbase_tx_suffix.capacity()
+            + 32 // job_message.merkle_root: U256Owned
     }
 }
 

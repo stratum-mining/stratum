@@ -714,10 +714,10 @@ impl ExtendedChannel {
                             .map_err(ExtendedChannelError::JobFactoryError)?;
 
                         let job_id = new_job.get_job_id();
-                        // add the new active job to the job store, dropping the evicted past
+                        // add the new active job to the job store, dropping every evicted past
                         // job's target mapping (its shares degrade to InvalidJobId) before the
-                        // new job's is recorded, as the evicted job may carry the same ID
-                        if let Some(evicted_job_id) = self.job_store.add_active_job(new_job) {
+                        // new job's is recorded, as an evicted job may carry the same ID
+                        for evicted_job_id in self.job_store.add_active_job(new_job) {
                             self.job_id_to_target.remove(&evicted_job_id);
                         }
                         self.job_id_to_target.insert(job_id, self.target);
@@ -786,10 +786,10 @@ impl ExtendedChannel {
                 }
 
                 let job_id = extended_job.get_job_id();
-                // the evicted past job's target mapping is dropped (its shares degrade to
-                // InvalidJobId) before the new job's is recorded, as the evicted job may carry
+                // every evicted past job's target mapping is dropped (its shares degrade to
+                // InvalidJobId) before the new job's is recorded, as an evicted job may carry
                 // the same ID
-                if let Some(evicted_job_id) = self.job_store.add_active_job(extended_job) {
+                for evicted_job_id in self.job_store.add_active_job(extended_job) {
                     self.job_id_to_target.remove(&evicted_job_id);
                 }
                 self.job_id_to_target.insert(job_id, self.target);
@@ -994,8 +994,8 @@ impl ExtendedChannel {
             self.job_id_to_target.clear();
         }
 
-        // dropping the evicted past job's target mapping (its shares degrade to InvalidJobId)
-        if let Some(evicted_job_id) = self.job_store.add_active_job(new_job) {
+        // dropping every evicted past job's target mapping (its shares degrade to InvalidJobId)
+        for evicted_job_id in self.job_store.add_active_job(new_job) {
             self.job_id_to_target.remove(&evicted_job_id);
         }
 
@@ -4323,6 +4323,170 @@ mod tests {
         // target metadata must not outlive the jobs it belongs to: one entry for the active
         // job plus one per retained past job
         assert_eq!(channel.job_id_to_target.len(), MAX_PAST_JOBS + 1);
+    }
+
+    #[test]
+    fn test_future_and_past_jobs_are_bounded_by_memory() {
+        use crate::extranonce_manager::ExtranonceAllocator;
+        use crate::server::jobs::job_store::MAX_FUTURE_JOBS_BYTES;
+        use crate::server::jobs::MeasuredJob;
+
+        let mut allocator = ExtranonceAllocator::new(vec![], 1, 2, 0, [0; 16]).unwrap();
+        let old_prefix = allocator.allocate_extended(0).unwrap();
+        let new_prefix = allocator.allocate_extended(0).unwrap();
+
+        let mut channel = ExtendedChannel::new(
+            1,
+            "user_identity".to_string(),
+            old_prefix.into(),
+            Target::from_le_bytes([0xff; 32]),
+            1e-9,
+            true,
+            4u16,
+            100,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let ntime = 1747092633;
+        let prev_hash: binary_sv2::U256Owned = [
+            200, 53, 253, 129, 214, 31, 43, 84, 179, 58, 58, 76, 128, 213, 24, 53, 38, 144, 205,
+            88, 172, 20, 251, 22, 217, 141, 21, 221, 21, 0, 0, 0,
+        ]
+        .into();
+        let nbits = 503543726;
+        channel.set_chain_tip(ChainTip::new(prev_hash.clone(), nbits, ntime));
+
+        // 6,500 one-byte script outputs = 65,000 bytes on the wire (~660 KiB in memory per job).
+        const OUTPUT_COUNT: u32 = 6_500;
+        let mut raw_outputs = Vec::with_capacity(OUTPUT_COUNT as usize * 10);
+        for _ in 0..OUTPUT_COUNT {
+            raw_outputs.extend_from_slice(&0u64.to_le_bytes());
+            raw_outputs.push(1);
+            raw_outputs.push(0x6a); // OP_RETURN
+        }
+
+        let make_heavy_template = |template_id: u64, future_template: bool| NewTemplate {
+            template_id,
+            future_template,
+            version: 536870912,
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![82, 0].try_into().unwrap(),
+            coinbase_tx_input_sequence: u32::MAX,
+            coinbase_tx_value_remaining: 0,
+            coinbase_tx_outputs_count: OUTPUT_COUNT,
+            coinbase_tx_outputs: raw_outputs.clone().try_into().unwrap(),
+            coinbase_tx_locktime: 0,
+            merkle_path: vec![].try_into().unwrap(),
+        };
+
+        // --- Future job flood (including retired prefix release) ---
+        channel
+            .on_new_template(make_heavy_template(0, true), vec![])
+            .unwrap();
+        let single_job_bytes = channel
+            .job_store
+            .get_future_job(channel.get_future_job_id_from_template_id(0).unwrap())
+            .unwrap()
+            .memory_bytes();
+        assert!(single_job_bytes > MAX_FUTURE_JOBS_BYTES);
+
+        // Rotate prefix out so future template 0 is the only job holding old_prefix.
+        channel.set_extranonce_prefix(new_prefix).unwrap();
+        assert_eq!(allocator.allocated_count(), 2);
+
+        let flood_size = (MAX_FUTURE_JOBS * 2) as u64;
+        for template_id in 1..flood_size {
+            channel
+                .on_new_template(make_heavy_template(template_id, true), vec![])
+                .unwrap();
+            assert_eq!(channel.job_store.future_jobs_len(), 1);
+            assert_eq!(channel.job_store.future_jobs_bytes(), single_job_bytes);
+        }
+
+        // Evicted future job released old_prefix back to the allocator and cleared template IDs.
+        assert_eq!(allocator.allocated_count(), 1);
+        allocator.release_dropped_prefixes();
+        assert!(allocator.allocate_extended(0).is_ok());
+        for template_id in 0..flood_size - 1 {
+            assert!(channel
+                .get_future_job_id_from_template_id(template_id)
+                .is_none());
+        }
+
+        // The single surviving max-size future job can be activated and mined on.
+        let latest_template_id = flood_size - 1;
+        let latest_job_id = channel
+            .get_future_job_id_from_template_id(latest_template_id)
+            .unwrap();
+        channel
+            .on_set_new_prev_hash(SetNewPrevHash {
+                template_id: latest_template_id,
+                prev_hash: prev_hash.clone(),
+                ntime_start: ntime,
+                n_bits: nbits,
+                target: [0xff; 32].into(),
+            })
+            .unwrap();
+        assert_eq!(channel.job_store.future_jobs_bytes(), 0);
+        let share_ok = channel.validate_share(SubmitSharesExtended {
+            channel_id: 1,
+            sequence_number: 0,
+            job_id: latest_job_id,
+            nonce: 0,
+            ntime,
+            version: 536870912,
+            extranonce: vec![0, 0, 0, 0].try_into().unwrap(),
+        });
+        assert!(share_ok.is_ok());
+
+        // --- Past & stale job flood (target cleanup + InvalidJobId on evicted jobs) ---
+        let mut active_job_ids = vec![latest_job_id];
+        for i in 0..flood_size {
+            channel
+                .on_new_template(make_heavy_template(1_000 + i, false), vec![])
+                .unwrap();
+            active_job_ids.push(channel.get_active_job().unwrap().get_job_id());
+            assert_eq!(channel.job_store.past_jobs_len(), 1);
+            assert_eq!(channel.job_id_to_target.len(), 2);
+        }
+
+        // Share against an evicted past job must be rejected as InvalidJobId.
+        let evicted_job_id = active_job_ids[0];
+        assert!(channel.get_past_job(evicted_job_id).is_none());
+        assert!(channel.get_job_target(evicted_job_id).is_none());
+        let share_evicted = channel.validate_share(SubmitSharesExtended {
+            channel_id: 1,
+            sequence_number: 1,
+            job_id: evicted_job_id,
+            nonce: 0,
+            ntime,
+            version: 536870912,
+            extranonce: vec![0, 0, 0, 0].try_into().unwrap(),
+        });
+        assert!(matches!(
+            share_evicted,
+            Err(ShareValidationError::InvalidJobId(_))
+        ));
+
+        // Tip transition drains past + displaced active into stale_jobs: at most 2 heavy jobs.
+        channel
+            .on_new_template(make_heavy_template(2_000, true), vec![])
+            .unwrap();
+        channel
+            .on_set_new_prev_hash(SetNewPrevHash {
+                template_id: 2_000,
+                prev_hash,
+                ntime_start: ntime + 1,
+                n_bits: nbits,
+                target: [0xff; 32].into(),
+            })
+            .unwrap();
+        assert_eq!(channel.job_store.past_jobs_bytes(), 0);
+        assert_eq!(channel.job_store.stale_jobs_len(), 2);
     }
 
     #[test]

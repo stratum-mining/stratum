@@ -1114,6 +1114,66 @@ mod tests {
     }
 
     #[test]
+    fn test_future_template_storage_is_bounded_by_memory() {
+        let mut group_channel = GroupChannel::new(1, 32, true, None, None).unwrap();
+
+        // 6,500 one-byte script outputs = 65,000 bytes on the wire (~650 KiB in memory per job).
+        const OUTPUT_COUNT: u32 = 6_500;
+        let mut raw_outputs = Vec::with_capacity(OUTPUT_COUNT as usize * 10);
+        for _ in 0..OUTPUT_COUNT {
+            raw_outputs.extend_from_slice(&0u64.to_le_bytes());
+            raw_outputs.push(1);
+            raw_outputs.push(0x6a); // OP_RETURN
+        }
+
+        let flood_size = (MAX_FUTURE_JOBS * 2) as u64;
+        for template_id in 0..flood_size {
+            let template = NewTemplate {
+                template_id,
+                future_template: true,
+                version: 536870912,
+                coinbase_tx_version: 2,
+                coinbase_prefix: vec![2, 159, 0, 0].try_into().unwrap(),
+                coinbase_tx_input_sequence: u32::MAX,
+                coinbase_tx_value_remaining: 0,
+                coinbase_tx_outputs_count: OUTPUT_COUNT,
+                coinbase_tx_outputs: raw_outputs.clone().try_into().unwrap(),
+                coinbase_tx_locktime: 0,
+                merkle_path: vec![].try_into().unwrap(),
+            };
+            group_channel.on_new_template(template, vec![]).unwrap();
+            assert_eq!(group_channel.job_store.future_jobs_len(), 1);
+        }
+
+        // Earlier templates were evicted along with their mappings; only the latest survives.
+        for template_id in 0..flood_size - 1 {
+            assert!(group_channel
+                .get_future_job_id_from_template_id(template_id)
+                .is_none());
+        }
+        let latest_template_id = flood_size - 1;
+        let latest_job_id = group_channel
+            .get_future_job_id_from_template_id(latest_template_id)
+            .expect("single max-size future job must survive");
+
+        // The single surviving max-size job can still be activated.
+        let set_new_prev_hash = SetNewPrevHash {
+            template_id: latest_template_id,
+            prev_hash: [0u8; 32].into(),
+            ntime_start: 1747092633,
+            n_bits: 0x1d00ffff,
+            target: [0xff; 32].into(),
+        };
+        group_channel
+            .on_set_new_prev_hash(set_new_prev_hash)
+            .unwrap();
+        assert_eq!(
+            group_channel.get_active_job().map(|j| j.get_job_id()),
+            Some(latest_job_id)
+        );
+    }
+
+    #[test]
     fn test_replaced_active_job_is_dropped() {
         let mut group_channel = GroupChannel::new(1, 32, true, None, None).unwrap();
         group_channel.set_chain_tip(ChainTip::new([0; 32].into(), 0x1d00ffff, 1));
