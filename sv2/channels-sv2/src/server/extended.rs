@@ -75,7 +75,10 @@ use mining_sv2::{
     ERROR_CODE_UPDATE_CHANNEL_INVALID_NOMINAL_HASHRATE,
     ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE, ERROR_CODE_VERSION_ROLLING_NOT_ALLOWED,
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned as SetNewPrevHashTdp};
 use tracing::debug;
 
@@ -806,7 +809,8 @@ impl ExtendedChannel {
     /// job is kept for activation by [`activate_future_job`](Self::activate_future_job); with
     /// one, it requires the chain tip, is active under it and moves the previously active job to
     /// past jobs, as [`on_new_template`](Self::on_new_template) does, and
-    /// [`validate_share`](Self::validate_share) bounds its shares by that `ntime_start`.
+    /// [`validate_share`](Self::validate_share) bounds its shares from below by that
+    /// `ntime_start`.
     ///
     /// Returns the job ID, which identifies the job to the miner and to
     /// [`activate_future_job`](Self::activate_future_job);
@@ -1011,11 +1015,11 @@ impl ExtendedChannel {
     ///
     /// Updates the channel state with the result of the share validation.
     /// Rejects shares whose `ntime` is outside
-    /// `[ntime_start, ntime_start + MAX_FUTURE_BLOCK_TIME]`, where `ntime_start` is the referenced
+    /// `[ntime_start, now + MAX_FUTURE_BLOCK_TIME]`, where `ntime_start` is the referenced
     /// job's: the chain tip's for jobs built from a template or activated under it, the given one
     /// for jobs installed via [`on_prebuilt_job`](Self::on_prebuilt_job), and the group job's
-    /// own for jobs installed via [`on_group_channel_job`](Self::on_group_channel_job) (see
-    /// [`MAX_FUTURE_BLOCK_TIME`] for why this upper bound is clockless).
+    /// own for jobs installed via [`on_group_channel_job`](Self::on_group_channel_job), and
+    /// `now` is the system clock's Unix time (see [`MAX_FUTURE_BLOCK_TIME`]).
     ///
     /// Version rolling is enforced per the job's own `version_rolling_allowed`, which
     /// [`on_group_channel_job`](Self::on_group_channel_job) keeps no looser than the channel's
@@ -1030,6 +1034,20 @@ impl ExtendedChannel {
     pub fn validate_share(
         &mut self,
         share: SubmitSharesExtendedOwned,
+    ) -> Result<ShareValidationResult, ShareValidationError> {
+        // a system clock set before the Unix epoch counts as the epoch itself
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.validate_share_with_now(share, now)
+    }
+
+    /// [`validate_share`](Self::validate_share) with the clock at `now`, in seconds of Unix time.
+    fn validate_share_with_now(
+        &mut self,
+        share: SubmitSharesExtendedOwned,
+        now: u64,
     ) -> Result<ShareValidationResult, ShareValidationError> {
         // the accepted-share dedup cache is a hard budget on servers: forgetting a
         // still-valid hash would re-enable duplicate-share replay, so once the budget is hit
@@ -1127,13 +1145,13 @@ impl ExtendedChannel {
         let prev_hash = chain_tip.prev_hash();
         let nbits = CompactTarget::from_consensus(chain_tip.nbits());
 
-        // the share's ntime is bounded by the ntime_start of the job it references: a job built
-        // by this channel from a template takes it from the chain tip at creation, a future job
-        // receives it from the SetNewPrevHash that activates it, a prebuilt job carries the one
-        // the application gave it, and a job installed via on_group_channel_job carries the
-        // group job's own, which differs from this channel's tip if the application fans the
-        // group job out before updating the tip. Every active or past job carries one: a job
-        // without it is a future job, which is never mined on.
+        // the share's ntime is bounded from below by the ntime_start of the job it references: a
+        // job built by this channel from a template takes it from the chain tip at creation, a
+        // future job receives it from the SetNewPrevHash that activates it, a prebuilt job
+        // carries the one the application gave it, and a job installed via on_group_channel_job
+        // carries the group job's own, which differs from this channel's tip if the application
+        // fans the group job out before updating the tip. Every active or past job carries one:
+        // a job without it is a future job, which is never mined on.
         let job_ntime_start = job
             .get_ntime_start()
             .expect("active and past jobs carry an ntime_start");
@@ -1146,10 +1164,9 @@ impl ExtendedChannel {
             ));
         }
 
-        // consensus caps block timestamps at ~2h in the future; the allowance is anchored at the
-        // receipt of the message that supplied ntime_start, since this crate has no clock (see
-        // MAX_FUTURE_BLOCK_TIME)
-        if share.ntime > job_ntime_start.saturating_add(MAX_FUTURE_BLOCK_TIME) {
+        // consensus caps block timestamps at 2h past the clock, whatever the job's ntime_start
+        // is (see MAX_FUTURE_BLOCK_TIME)
+        if u64::from(share.ntime) > now + u64::from(MAX_FUTURE_BLOCK_TIME) {
             self.share_accounting
                 .increment_rejected_shares(ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE);
             return Err(ShareValidationError::Invalid(
@@ -1325,7 +1342,10 @@ mod tests {
         ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT,
         ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
     };
-    use std::convert::TryInto;
+    use std::{
+        convert::TryInto,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     use template_distribution_sv2::{
         NewTemplateOwned as NewTemplate, SetNewPrevHashOwned as SetNewPrevHash,
     };
@@ -4327,30 +4347,14 @@ mod tests {
 
     #[test]
     fn test_share_validation_ntime_above_max_future_block_time() {
-        // Regression test: a share ntime beyond the chain tip's ntime_start +
-        // MAX_FUTURE_BLOCK_TIME would put a consensus-invalid timestamp in the block header,
-        // so it must be rejected; ntime exactly on the bound is still accepted.
+        // Regression test: a share ntime more than MAX_FUTURE_BLOCK_TIME past the clock would
+        // put a consensus-invalid timestamp in the block header, so it must be rejected,
+        // wherever the job's ntime_start is; ntime exactly on the bound is still accepted.
         let channel_id = 1;
         let extranonce_prefix = [
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]
         .to_vec();
-
-        let mut channel = ExtendedChannel::new(
-            channel_id,
-            "user_identity".to_string(),
-            ExtranoncePrefix::from_wire(extranonce_prefix).unwrap(),
-            Target::from_le_bytes([0xff; 32]),
-            1_000.0, // bigger hashrate to get higher difficulty
-            true,
-            8u16,
-            100,
-            1.0,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
 
         let template = NewTemplate {
             template_id: 1,
@@ -4384,21 +4388,39 @@ mod tests {
             script_pubkey: ScriptBuf::from(script_bytes),
         }];
 
-        // anchor the tip so the pre-mined share (ntime 1745611105, nonce 16647, from
-        // test_share_validation_valid_share) sits exactly on the upper bound
-        let share_ntime: u32 = 1745611105;
-        let ntime = share_ntime - crate::MAX_FUTURE_BLOCK_TIME;
         let n_bits = 453040064;
-        let prev_hash = [
+        let prev_hash: U256 = [
             23, 205, 72, 134, 153, 86, 220, 153, 224, 28, 216, 146, 228, 120, 227, 157, 213, 99,
             160, 163, 128, 59, 139, 190, 158, 62, 0, 0, 0, 0, 0, 0,
         ]
         .into();
-        channel.set_chain_tip(ChainTip::new(prev_hash, n_bits, ntime));
-        channel
-            .on_new_template(template, coinbase_reward_outputs)
+        let channel_with_job = |job_ntime_start: u32| {
+            let mut channel = ExtendedChannel::new(
+                channel_id,
+                "user_identity".to_string(),
+                ExtranoncePrefix::from_wire(extranonce_prefix.clone()).unwrap(),
+                Target::from_le_bytes([0xff; 32]),
+                1_000.0, // bigger hashrate to get higher difficulty
+                true,
+                8u16,
+                100,
+                1.0,
+                None,
+                None,
+                None,
+            )
             .unwrap();
+            channel.set_chain_tip(ChainTip::new(prev_hash.clone(), n_bits, job_ntime_start));
+            channel
+                .on_new_template(template.clone(), coinbase_reward_outputs.clone())
+                .unwrap();
+            channel
+        };
 
+        // set the clock so the pre-mined share (ntime 1745611105, nonce 16647, from
+        // test_share_validation_valid_share) sits exactly on the upper bound
+        let share_ntime: u32 = 1745611105;
+        let now = u64::from(share_ntime - crate::MAX_FUTURE_BLOCK_TIME);
         let share = |sequence_number: u32, ntime: u32| SubmitSharesExtended {
             channel_id,
             sequence_number,
@@ -4409,17 +4431,35 @@ mod tests {
             extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
         };
 
+        // the job's ntime_start is ahead of the clock, and the bound stays the clock's
+        let mut channel = channel_with_job(share_ntime - 60);
+
         // one second above the bound: rejected before any PoW evaluation
-        let res = channel.validate_share(share(0, share_ntime + 1));
+        let res = channel.validate_share_with_now(share(0, share_ntime + 1), now);
         assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
 
-        // u32::MAX is likewise rejected (the bound saturates instead of wrapping)
-        let res = channel.validate_share(share(1, u32::MAX));
+        // u32::MAX is likewise rejected
+        let res = channel.validate_share_with_now(share(1, u32::MAX), now);
         assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
 
         // exactly on the bound: the pre-mined share is accepted
-        let res = channel.validate_share(share(2, share_ntime));
+        let res = channel.validate_share_with_now(share(2, share_ntime), now);
         assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
+
+        // the job's ntime_start is over two hours behind the clock, and the pre-mined share is
+        // accepted at the clock's time
+        let mut channel = channel_with_job(share_ntime - crate::MAX_FUTURE_BLOCK_TIME - 1);
+        let res = channel.validate_share_with_now(share(0, share_ntime), share_ntime.into());
+        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
+
+        // validate_share takes the time from the system clock: three hours ahead of it is
+        // rejected
+        let system_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let res = channel.validate_share(share(1, system_time + 3 * 60 * 60));
+        assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
     }
 
     #[test]
@@ -4525,14 +4565,6 @@ mod tests {
         let res = channel.validate_share(share(0, job_ntime_start - 1));
         assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
         assert_eq!(channel.get_share_accounting().get_shares_accepted(), 0);
-
-        // the upper bound is anchored at the job's ntime_start as well: one second past it is
-        // rejected, exactly on it is accepted
-        let res =
-            channel.validate_share(share(2, job_ntime_start + crate::MAX_FUTURE_BLOCK_TIME + 1));
-        assert!(matches!(res.unwrap_err(), ShareValidationError::Invalid(_)));
-        let res = channel.validate_share(share(3, job_ntime_start + crate::MAX_FUTURE_BLOCK_TIME));
-        assert!(matches!(res, Ok(ShareValidationResult::Valid(_))));
 
         // at the job's ntime_start the share is accepted (channel target is permissive)
         let res = channel.validate_share(share(1, job_ntime_start));
@@ -5860,9 +5892,9 @@ mod tests {
     fn test_prebuilt_job_carries_its_own_ntime_start() {
         // the application stamps the job with the time it was produced, which is above the
         // tip's ntime_start once the tip has aged (§5.3.16), and the miner starts hashing there
-        // (§5.3.11); shares are bounded by the job's ntime_start, not the tip's, whether the job
-        // is installed directly or imported from a group channel, and a job below the tip's is
-        // refused
+        // (§5.3.11); shares are bounded from below by the job's ntime_start, not the tip's,
+        // whether the job is installed directly or imported from a group channel, and a job
+        // below the tip's is refused
         let tip_ntime = 1745596910;
         // network target 000000000000d7c0..., so that no share finds a block by accident
         let chain_tip = ChainTip::new([9u8; 32].into(), 453040064, tip_ntime);
@@ -5919,12 +5951,7 @@ mod tests {
                 Err(ShareValidationError::Invalid(_))
             ));
             assert!(matches!(
-                channel
-                    .validate_share(share(1, job_ntime_start + crate::MAX_FUTURE_BLOCK_TIME + 1)),
-                Err(ShareValidationError::Invalid(_))
-            ));
-            assert!(matches!(
-                channel.validate_share(share(2, job_ntime_start)),
+                channel.validate_share(share(1, job_ntime_start)),
                 Ok(ShareValidationResult::Valid(_))
             ));
         }
