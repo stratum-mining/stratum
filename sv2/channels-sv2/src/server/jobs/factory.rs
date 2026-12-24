@@ -572,6 +572,9 @@ impl JobFactory {
     /// Returns [`JobFactoryError::InvalidPrebuiltCoinbase`] if the bytes around a slot of
     /// `full_extranonce_size` zero bytes do not deserialize as a coinbase transaction: the job's
     /// merkle root could not be computed from them, see [`merkle_root_from_path`].
+    ///
+    /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if `full_extranonce_size` alone exceeds
+    /// [`MAX_SCRIPT_SIG_SIZE`].
     pub fn new_extended_job_from_prebuilt_job(
         &mut self,
         channel_id: u32,
@@ -579,6 +582,10 @@ impl JobFactory {
         job: PrebuiltJob,
         full_extranonce_size: usize,
     ) -> Result<ExtendedJob, JobFactoryError> {
+        if full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
+            return Err(JobFactoryError::ScriptSigSizeTooLarge);
+        }
+
         // the same deserialization share validation (extended) and job creation (standard) run
         // on the bytes, so bytes that cannot serve a job are refused before any channel state
         // is touched
@@ -1324,6 +1331,13 @@ mod tests {
             job_factory.new_extended_job_from_prebuilt_job(3, vec![0], junk, 32),
             Err(JobFactoryError::InvalidPrebuiltCoinbase)
         ));
+
+        for size in [usize::MAX, MAX_SCRIPT_SIG_SIZE + 1] {
+            assert!(matches!(
+                job_factory.new_extended_job_from_prebuilt_job(3, vec![0], job.clone(), size),
+                Err(JobFactoryError::ScriptSigSizeTooLarge)
+            ));
+        }
 
         let extended_job = job_factory
             .new_extended_job_from_prebuilt_job(3, vec![0], job.clone(), 32)
