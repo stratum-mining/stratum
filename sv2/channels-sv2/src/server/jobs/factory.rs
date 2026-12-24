@@ -215,10 +215,7 @@ impl JobFactory {
         template: NewTemplateOwned,
         additional_coinbase_outputs: Vec<TxOut>,
     ) -> Result<StandardJob, JobFactoryError> {
-        let coinbase_outputs_sum = additional_coinbase_outputs
-            .iter()
-            .map(|o| o.value.to_sat())
-            .sum::<u64>();
+        let coinbase_outputs_sum = checked_outputs_sum(&additional_coinbase_outputs)?;
         if coinbase_outputs_sum != template.coinbase_tx_value_remaining {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
@@ -304,10 +301,7 @@ impl JobFactory {
         additional_coinbase_outputs: Vec<TxOut>,
         full_extranonce_size: usize,
     ) -> Result<ExtendedJob, JobFactoryError> {
-        let coinbase_outputs_sum = additional_coinbase_outputs
-            .iter()
-            .map(|o| o.value.to_sat())
-            .sum::<u64>();
+        let coinbase_outputs_sum = checked_outputs_sum(&additional_coinbase_outputs)?;
         if coinbase_outputs_sum != template.coinbase_tx_value_remaining {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
@@ -398,10 +392,7 @@ impl JobFactory {
         additional_coinbase_outputs: Vec<TxOut>,
         full_extranonce_size: usize,
     ) -> Result<(Vec<u8>, Vec<u8>), JobFactoryError> {
-        let coinbase_outputs_sum = additional_coinbase_outputs
-            .iter()
-            .map(|o| o.value.to_sat())
-            .sum::<u64>();
+        let coinbase_outputs_sum = checked_outputs_sum(&additional_coinbase_outputs)?;
         if coinbase_outputs_sum != template.coinbase_tx_value_remaining {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
@@ -445,10 +436,7 @@ impl JobFactory {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
         }
 
-        let coinbase_outputs_sum = additional_coinbase_outputs
-            .iter()
-            .map(|o| o.value.to_sat())
-            .sum::<u64>();
+        let coinbase_outputs_sum = checked_outputs_sum(&additional_coinbase_outputs)?;
         if coinbase_outputs_sum != template.coinbase_tx_value_remaining {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
@@ -842,6 +830,14 @@ impl JobFactory {
     }
 }
 
+// Sums the values of `outputs`, refusing a total that does not fit in a `u64`.
+fn checked_outputs_sum(outputs: &[TxOut]) -> Result<u64, JobFactoryError> {
+    outputs.iter().try_fold(0u64, |sum, output| {
+        sum.checked_add(output.value.to_sat())
+            .ok_or(JobFactoryError::CoinbaseOutputsSumOverflow)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,6 +1170,55 @@ mod tests {
         assert!(matches!(
             new_custom_job(MAX_COINBASE_PREFIX_SIZE + 1).unwrap_err(),
             JobFactoryError::ScriptSigSizeTooLarge
+        ));
+    }
+
+    #[test]
+    fn test_coinbase_outputs_sum_overflow_is_refused() {
+        let mut job_factory = JobFactory::new(true, Some("Stratum V2 SRI Pool".to_string()), None);
+        let chain_tip = ChainTip::new([0u8; 32].into(), 503543726, 1746839905);
+
+        // u64::MAX + 5000000001 wraps to 5000000000, the template's
+        // `coinbase_tx_value_remaining`, so a wrapping sum would match it
+        let mut outputs = coinbase_reward_outputs();
+        outputs[0].value = Amount::from_sat(u64::MAX);
+        outputs.push(TxOut {
+            value: Amount::from_sat(5000000001),
+            script_pubkey: outputs[0].script_pubkey.clone(),
+        });
+        let template = || template_with_coinbase_prefix(vec![82, 0]);
+
+        assert!(matches!(
+            job_factory
+                .new_standard_job(1, None, vec![0; 32], template(), outputs.clone())
+                .unwrap_err(),
+            JobFactoryError::CoinbaseOutputsSumOverflow
+        ));
+        assert!(matches!(
+            job_factory
+                .new_extended_job(1, None, vec![0; 32], template(), outputs.clone(), 32)
+                .unwrap_err(),
+            JobFactoryError::CoinbaseOutputsSumOverflow
+        ));
+        assert!(matches!(
+            job_factory
+                .new_coinbase_tx_prefix_and_suffix(template(), outputs.clone(), 32)
+                .unwrap_err(),
+            JobFactoryError::CoinbaseOutputsSumOverflow
+        ));
+        assert!(matches!(
+            job_factory
+                .new_custom_job(
+                    1,
+                    1,
+                    vec![0].try_into().unwrap(),
+                    chain_tip,
+                    template(),
+                    outputs,
+                    32,
+                )
+                .unwrap_err(),
+            JobFactoryError::CoinbaseOutputsSumOverflow
         ));
     }
 
