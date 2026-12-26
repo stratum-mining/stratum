@@ -2,6 +2,8 @@ extern crate alloc;
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+#[cfg(not(feature = "no_std"))]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{bitvector::BitVector, MAX_EXTRANONCE_LEN};
 
@@ -125,7 +127,13 @@ pub struct AllocatedExtranoncePrefix(ExtranoncePrefix);
 #[derive(Debug)]
 struct PrefixAllocation {
     local_index: u32,
+    /// The allocator's bitmap of dropped indices.
     bitmap: Weak<BitVector>,
+    // only server channels free an unused prefix, and they are not built with no_std
+    #[cfg(not(feature = "no_std"))]
+    allocation_bitmap: Weak<BitVector>,
+    #[cfg(not(feature = "no_std"))]
+    released_unused: AtomicBool,
 }
 
 impl ExtranoncePrefix {
@@ -264,6 +272,25 @@ impl ExtranoncePrefix {
         }
     }
 
+    /// Free the allocator index of a prefix that no channel ever used, such as one handed to
+    /// a channel constructor that refused the request.
+    ///
+    /// Unlike a plain drop, this does not reserve the index until later `prev_hash` changes:
+    /// no share can have been accepted under a prefix that never belonged to a channel, so the
+    /// index is safe to hand out again right away. Does nothing for wire-sourced prefixes.
+    #[cfg(not(feature = "no_std"))]
+    pub(crate) fn release_unused(self) {
+        if let Some(allocation) = &self.allocation {
+            // snapshots share the record, but a prefix no channel used has none
+            if Arc::strong_count(allocation) == 1 {
+                allocation.released_unused.store(true, Ordering::Release);
+                if let Some(bitmap) = allocation.allocation_bitmap.upgrade() {
+                    bitmap.set(allocation.local_index as usize, false);
+                }
+            }
+        }
+    }
+
     /// Whether this prefix currently reserves a slot in a live allocator's bitmap.
     ///
     /// `false` for wire-sourced prefixes (see [`from_wire`](Self::from_wire)) and for
@@ -294,6 +321,7 @@ impl AllocatedExtranoncePrefix {
         upstream_prefix_len: u8,
         prefix: Vec<u8>,
         bitmap: Weak<BitVector>,
+        #[cfg(not(feature = "no_std"))] allocation_bitmap: Weak<BitVector>,
     ) -> Self {
         Self(ExtranoncePrefix {
             prefix,
@@ -301,6 +329,10 @@ impl AllocatedExtranoncePrefix {
             allocation: Some(Arc::new(PrefixAllocation {
                 local_index,
                 bitmap,
+                #[cfg(not(feature = "no_std"))]
+                allocation_bitmap,
+                #[cfg(not(feature = "no_std"))]
+                released_unused: AtomicBool::new(false),
             })),
         })
     }
@@ -365,6 +397,10 @@ impl Eq for ExtranoncePrefix {}
 
 impl Drop for PrefixAllocation {
     fn drop(&mut self) {
+        #[cfg(not(feature = "no_std"))]
+        if *self.released_unused.get_mut() {
+            return;
+        }
         if let Some(bitmap) = self.bitmap.upgrade() {
             bitmap.set(self.local_index as usize, true);
         }
