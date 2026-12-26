@@ -569,6 +569,9 @@ impl JobFactory {
     /// `ntime_start` the job is a future job; with one it is active, and the channel installing
     /// it checks the value against its chain tip.
     ///
+    /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if `full_extranonce_size` exceeds
+    /// [`MAX_SCRIPT_SIG_SIZE`], before allocating the zero-filled extranonce slot.
+    ///
     /// Returns [`JobFactoryError::InvalidPrebuiltCoinbase`] if the bytes around a slot of
     /// `full_extranonce_size` zero bytes do not deserialize as a coinbase transaction: the job's
     /// merkle root could not be computed from them, see [`merkle_root_from_path`].
@@ -579,6 +582,10 @@ impl JobFactory {
         job: PrebuiltJob,
         full_extranonce_size: usize,
     ) -> Result<ExtendedJob, JobFactoryError> {
+        if full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
+            return Err(JobFactoryError::ScriptSigSizeTooLarge);
+        }
+
         // the same deserialization share validation (extended) and job creation (standard) run
         // on the bytes, so bytes that cannot serve a job are refused before any channel state
         // is touched
@@ -1362,5 +1369,31 @@ mod tests {
             .unwrap();
         assert_eq!(extended_job.get_job_id(), 2);
         assert!(extended_job.is_future());
+    }
+
+    #[test]
+    fn test_new_extended_job_from_prebuilt_job_rejects_oversized_extranonce_before_alloc() {
+        let mut job_factory = JobFactory::new(false, Some("pool".to_string()), None);
+        let job = PrebuiltJob {
+            ntime_start: Some(100),
+            version: 536870912,
+            coinbase_tx_prefix: vec![1, 2, 3].try_into().unwrap(),
+            coinbase_tx_suffix: vec![4, 5].try_into().unwrap(),
+            merkle_path: vec![[9u8; 32].into()].try_into().unwrap(),
+        };
+
+        assert!(matches!(
+            job_factory.new_extended_job_from_prebuilt_job(
+                3,
+                vec![],
+                job.clone(),
+                MAX_SCRIPT_SIG_SIZE + 1,
+            ),
+            Err(JobFactoryError::ScriptSigSizeTooLarge)
+        ));
+        assert!(matches!(
+            job_factory.new_extended_job_from_prebuilt_job(3, vec![], job, usize::MAX),
+            Err(JobFactoryError::ScriptSigSizeTooLarge)
+        ));
     }
 }
