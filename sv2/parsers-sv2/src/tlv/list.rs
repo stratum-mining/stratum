@@ -35,9 +35,21 @@ impl<'a> TlvList<'a> {
     /// Creates a new TLV list from a slice of TLVs (building mode).
     ///
     /// Encodes the TLVs to raw bytes and stores them in an owned vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode error of a TLV that [`Tlv::encode`] rejects, and
+    /// [`TlvError::TooManyFields`] if `tlvs` holds more than 256 fields of one extension, the
+    /// number of field types an extension can define.
     pub fn from_slice(tlvs: &[Tlv]) -> Result<Self, TlvError> {
         let mut bytes = Vec::new();
+        let mut counts = BTreeMap::new();
         for tlv in tlvs {
+            let count = counts.entry(tlv.r#type.extension_type).or_insert(0);
+            *count += 1;
+            if *count > MAX_FIELDS_PER_EXTENSION {
+                return Err(TlvError::TooManyFields);
+            }
             bytes.extend_from_slice(&tlv.encode()?);
         }
         Ok(Self::Owned(bytes))
@@ -65,16 +77,14 @@ impl<'a> TlvList<'a> {
     /// negotiated extension, the number of field types an extension can define.
     pub fn for_extensions(&self, negotiated: &[u16]) -> Result<Vec<Tlv>, TlvError> {
         let mut tlvs = Vec::new();
-        let mut fields_per_extension = BTreeMap::new();
+        let mut counts: BTreeMap<u16, usize> = negotiated.iter().map(|ext| (*ext, 0)).collect();
         for tlv in self.iter() {
             let tlv = tlv?;
-            let extension_type = tlv.r#type.extension_type;
-            if negotiated.contains(&extension_type) {
-                let fields = fields_per_extension.entry(extension_type).or_insert(0);
-                if *fields == MAX_FIELDS_PER_EXTENSION {
+            if let Some(count) = counts.get_mut(&tlv.r#type.extension_type) {
+                *count += 1;
+                if *count > MAX_FIELDS_PER_EXTENSION {
                     return Err(TlvError::TooManyFields);
                 }
-                *fields += 1;
                 tlvs.push(tlv);
             }
         }
@@ -362,6 +372,35 @@ mod tests {
             );
         }
         assert_eq!(list.for_extensions(&[0x0003]), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_tlv_list_for_extensions_ignores_repeats_in_the_negotiated_list() {
+        let tlv1 = Tlv::new(0x0002, 0x01, b"worker1".to_vec()).unwrap();
+        let tlv2 = Tlv::new(0x0003, 0x01, b"data".to_vec()).unwrap();
+        let tlv3 = Tlv::new(0x0002, 0x02, b"other".to_vec()).unwrap();
+        let list = TlvList::from_slice(&[tlv1.clone(), tlv2, tlv3.clone()]).unwrap();
+
+        assert_eq!(
+            list.for_extensions(&[0x0002; u16::MAX as usize]),
+            Ok(vec![tlv1, tlv3])
+        );
+    }
+
+    #[test]
+    fn test_tlv_list_from_slice_bounds_the_fields_of_an_extension() {
+        let field = Tlv::new(0x0002, 0x01, vec![]).unwrap();
+        let other = Tlv::new(0x0003, 0x01, vec![]).unwrap();
+
+        let mut tlvs = [vec![field.clone(); 256], vec![other; 256]].concat();
+        let list = TlvList::from_slice(&tlvs).unwrap();
+        assert_eq!(list.for_extensions(&[0x0002, 0x0003]).unwrap(), tlvs);
+
+        tlvs.push(field);
+        assert!(matches!(
+            TlvList::from_slice(&tlvs),
+            Err(TlvError::TooManyFields)
+        ));
     }
 
     #[test]
