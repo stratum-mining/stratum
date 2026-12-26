@@ -260,7 +260,8 @@ impl ExtendedChannel {
         // otherwise exceed it is always valid.
         let target = target.min(max_target);
 
-        if extranonce_prefix.len() > MAX_EXTRANONCE_LEN as usize {
+        let full_extranonce_size = extranonce_prefix.len() + rollable_extranonce_size as usize;
+        if full_extranonce_size > MAX_EXTRANONCE_LEN as usize {
             return Err(ExtendedChannelError::ExtranoncePrefixTooLarge);
         }
 
@@ -268,9 +269,7 @@ impl ExtendedChannel {
 
         // conservative check against the spec's worst-case `NewTemplate::coinbase_prefix`.
         // the exact size is re-checked against each actual template in `JobFactory::coinbase`
-        if !job_factory
-            .fits_script_sig_budget(extranonce_prefix.len() + rollable_extranonce_size as usize)
-        {
+        if !job_factory.fits_script_sig_budget(full_extranonce_size) {
             return Err(ExtendedChannelError::ScriptSigSizeTooLarge);
         }
 
@@ -2450,10 +2449,17 @@ mod tests {
             ExtendedChannelError::ScriptSigSizeTooLarge
         ));
 
-        // one byte over the budget, via a longer extranonce prefix
+        // One byte over the budget, via a longer extranonce prefix.
+        // Two extra tag bytes make the scriptSig budget bind at a 30-byte full extranonce, so
+        // growing to 31 bytes stays below MAX_EXTRANONCE_LEN and isolates the scriptSig check.
+        assert!(new_extended_channel_with_pool_tag(
+            POOL_TAG_AT_SCRIPT_SIG_BUDGET + 2,
+            EXTRANONCE_PREFIX_LEN_AT_SCRIPT_SIG_BUDGET - 2,
+        )
+        .is_ok());
         let channel = new_extended_channel_with_pool_tag(
-            POOL_TAG_AT_SCRIPT_SIG_BUDGET,
-            EXTRANONCE_PREFIX_LEN_AT_SCRIPT_SIG_BUDGET + 1,
+            POOL_TAG_AT_SCRIPT_SIG_BUDGET + 2,
+            EXTRANONCE_PREFIX_LEN_AT_SCRIPT_SIG_BUDGET - 1,
         );
         assert!(matches!(
             channel.unwrap_err(),
@@ -5928,5 +5934,67 @@ mod tests {
                 Ok(ShareValidationResult::Valid(_))
             ));
         }
+    }
+
+    #[test]
+    fn constructors_reject_full_extranonce_exceeding_max_len() {
+        let max_target = Target::MAX;
+
+        // 21-byte prefix + 12-byte rollable extranonce = 33 bytes > MAX_EXTRANONCE_LEN (32).
+        let oversized_prefix = AllocatedExtranoncePrefix::for_test(vec![0; 21]).unwrap();
+        let pool_res = ExtendedChannel::new_for_pool(
+            1,
+            "user".to_string(),
+            oversized_prefix,
+            max_target,
+            1.0,
+            false,
+            12,
+            1,
+            1.0,
+            "test".to_string(),
+            None,
+        );
+        assert!(matches!(
+            pool_res,
+            Err(ExtendedChannelError::ExtranoncePrefixTooLarge)
+        ));
+
+        let oversized_prefix = AllocatedExtranoncePrefix::for_test(vec![0; 21]).unwrap();
+        let jdc_res = ExtendedChannel::new_for_job_declaration_client(
+            1,
+            "user".to_string(),
+            oversized_prefix,
+            max_target,
+            1.0,
+            false,
+            12,
+            1,
+            1.0,
+            Some("test".to_string()),
+            "".to_string(),
+            None,
+        );
+        assert!(matches!(
+            jdc_res,
+            Err(ExtendedChannelError::ExtranoncePrefixTooLarge)
+        ));
+
+        // 20-byte prefix + 12-byte rollable extranonce = 32 bytes == MAX_EXTRANONCE_LEN.
+        let max_prefix = AllocatedExtranoncePrefix::for_test(vec![0; 20]).unwrap();
+        assert!(ExtendedChannel::new_for_pool(
+            1,
+            "user".to_string(),
+            max_prefix,
+            max_target,
+            1.0,
+            false,
+            12,
+            1,
+            1.0,
+            "test".to_string(),
+            None,
+        )
+        .is_ok());
     }
 }
