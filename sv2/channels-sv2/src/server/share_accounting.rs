@@ -95,8 +95,9 @@ pub struct ShareAccounting {
     shares_accepted: u32,
     rejected_shares: HashMap<String, u32>,
     share_work_sum: f64,
+    acknowledged_work_sum: u64,
     last_batch_accepted: u32,
-    last_batch_work_sum: f64,
+    last_batch_work_sum: u64,
     batch_acknowledged: bool,
     share_batch_size: usize,
     // hashes accepted under `prev_hash`
@@ -125,8 +126,9 @@ impl ShareAccounting {
             shares_accepted: 0,
             rejected_shares: HashMap::new(),
             share_work_sum: 0.0,
+            acknowledged_work_sum: 0,
             last_batch_accepted: 0,
-            last_batch_work_sum: 0.0,
+            last_batch_work_sum: 0,
             batch_acknowledged: false,
             share_batch_size,
             seen_shares: HashSet::new(),
@@ -172,13 +174,19 @@ impl ShareAccounting {
         self.seen_shares.insert(share_hash);
 
         if self.batch_acknowledged || self.should_acknowledge() {
+            self.acknowledged_work_sum = self
+                .acknowledged_work_sum
+                .saturating_add(self.last_batch_work_sum);
             self.last_batch_accepted = 1;
-            self.last_batch_work_sum = share_work;
             self.batch_acknowledged = false;
         } else {
             self.last_batch_accepted = self.last_batch_accepted.saturating_add(1);
-            self.last_batch_work_sum += share_work;
         }
+
+        // Carry fractional work across batch acknowledgements so cumulative reported
+        // `SubmitShares.Success.new_shares_sum` matches `floor(share_work_sum)`.
+        self.last_batch_work_sum =
+            (self.share_work_sum as u64).saturating_sub(self.acknowledged_work_sum);
     }
 
     /// Tells the accounting which `prev_hash` the shares accepted from now on are mined on.
@@ -254,12 +262,15 @@ impl ShareAccounting {
         self.last_batch_accepted
     }
 
-    /// Returns the sum of work contributed by shares in the last batch.
+    /// Returns the integer work contributed by the last batch for `SubmitShares.Success`.
     ///
-    /// Note: this is meant to be used for `SubmitShares.Success` messages.
-    /// Therefore, it truncates `f64` into `u64`.
+    /// Fractional remainders are carried across batch acknowledgements so the cumulative sum of
+    /// reported values stays equal to `self.share_work_sum as u64` (at most `get_share_work_sum()`
+    /// and strictly less than 1.0 below it for totals within exact `f64` integer precision).
+    ///
+    /// Calling this method repeatedly for the same batch returns the same value.
     pub fn get_last_batch_work_sum(&self) -> u64 {
-        self.last_batch_work_sum as u64
+        self.last_batch_work_sum
     }
 
     /// Returns the total number of shares accepted on this channel.
@@ -611,5 +622,72 @@ mod tests {
         assert!(accounting.is_share_seen(hash(1)));
         accounting.set_prev_hash(tip(0));
         assert!(!accounting.is_share_seen(hash(0)));
+    }
+
+    #[test]
+    fn fractional_work_carries_across_batches() {
+        let hash = |i: u32| -> bitcoin::hashes::sha256d::Hash {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            bitcoin::hashes::sha256d::Hash::from_byte_array(bytes)
+        };
+
+        // 10 shares of 0.5 work closed individually -> sum of reported batches is 5, not 0.
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        let mut reported = 0u64;
+        for i in 1..=10u32 {
+            accounting.update_share_accounting(0.5, i, hash(i));
+            assert!(accounting.close_partial_batch());
+            let batch_work = accounting.get_last_batch_work_sum();
+            // Repeated reads for the same batch are idempotent.
+            assert_eq!(accounting.get_last_batch_work_sum(), batch_work);
+            reported += batch_work;
+        }
+        assert_eq!(reported, 5);
+        assert_eq!(accounting.get_share_work_sum(), 5.0);
+
+        // 4 shares of 1.5 work closed individually -> sum of reported batches is 6, not 4.
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        let mut reported = 0u64;
+        for i in 1..=4u32 {
+            accounting.update_share_accounting(1.5, i, hash(i));
+            assert!(accounting.close_partial_batch());
+            reported += accounting.get_last_batch_work_sum();
+        }
+        assert_eq!(reported, 6);
+        assert_eq!(accounting.get_share_work_sum(), 6.0);
+
+        // Mixed fractional work across full, partial, block-found, and prev_hash changes.
+        let mut accounting = ShareAccounting::new(3, 1_200);
+        let mut reported = 0u64;
+        let mut seq = 0u32;
+        for &(work, close_partial, mark_block, change_tip) in &[
+            (0.3, true, false, false),
+            (0.4, false, true, true),
+            (0.35, false, false, false),
+            (0.7, false, false, false),
+            (1.25, false, false, false),
+            (0.9, true, false, true),
+            (0.1, false, false, false),
+            (2.4, true, false, false),
+        ] {
+            seq += 1;
+            if change_tip {
+                accounting.set_prev_hash([seq as u8; 32].into());
+            }
+            accounting.update_share_accounting(work, seq, hash(seq));
+            if accounting.should_acknowledge() {
+                reported += accounting.get_last_batch_work_sum();
+            } else if mark_block {
+                reported += accounting.get_last_batch_work_sum();
+                accounting.mark_batch_acknowledged();
+            } else if close_partial && accounting.close_partial_batch() {
+                reported += accounting.get_last_batch_work_sum();
+            }
+        }
+        let total = accounting.get_share_work_sum();
+        assert_eq!(reported, total as u64);
+        assert!(total - (reported as f64) >= 0.0);
+        assert!(total - (reported as f64) < 1.0);
     }
 }
