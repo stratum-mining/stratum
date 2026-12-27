@@ -130,9 +130,11 @@ impl ExtendedChannel {
     ///
     /// Initializes the extended channel state with the provided parameters, including channel
     /// identifiers, difficulty targets, share accounting, and job management.
-    /// Returns an error if target/difficulty parameters are invalid or extranonce prefix
-    /// requirements are not met. In particular, a zero `max_target` is refused with
-    /// [`ExtendedChannelError::OpenChannelInvalidMaxTarget`].
+    /// Returns [`ExtendedChannelError::OpenChannelInvalidMaxTarget`] if `max_target` is zero,
+    /// [`ExtendedChannelError::OpenChannelInvalidNominalHashrate`] if `nominal_hashrate` or
+    /// `expected_share_per_minute` cannot be converted into a valid target, or
+    /// [`ExtendedChannelError::ExtranoncePrefixTooLarge`] if `extranonce_prefix` exceeds
+    /// [`MAX_EXTRANONCE_LEN`].
     ///
     /// For non-JD jobs, `pool_tag_string` is added to the coinbase scriptSig as
     /// `Sv2/pool_tag_string//`.
@@ -178,9 +180,11 @@ impl ExtendedChannel {
     ///
     /// Initializes the extended channel state with the provided parameters, including channel
     /// identifiers, difficulty targets, share accounting, and job management.
-    /// Returns an error if target/difficulty parameters are invalid or extranonce prefix
-    /// requirements are not met. In particular, a zero `max_target` is refused with
-    /// [`ExtendedChannelError::OpenChannelInvalidMaxTarget`].
+    /// Returns [`ExtendedChannelError::OpenChannelInvalidMaxTarget`] if `max_target` is zero,
+    /// [`ExtendedChannelError::OpenChannelInvalidNominalHashrate`] if `nominal_hashrate` or
+    /// `expected_share_per_minute` cannot be converted into a valid target, or
+    /// [`ExtendedChannelError::ExtranoncePrefixTooLarge`] if `extranonce_prefix` exceeds
+    /// [`MAX_EXTRANONCE_LEN`].
     ///
     /// The `pool_tag_string` and `miner_tag_string` are added to the coinbase scriptSig as
     /// `Sv2/pool_tag_string/miner_tag_string/`.
@@ -348,11 +352,11 @@ impl ExtendedChannel {
     /// every job created under it has become stale. This prevents the allocator from handing the
     /// same extranonce space to another live channel while those jobs still validate shares.
     ///
-    /// Returns an error if the new extranonce prefix and the channel's rollable extranonce would
-    /// exceed [`MAX_EXTRANONCE_LEN`], or if they would push the assembled coinbase `scriptSig`
-    /// past its budget (see
-    /// [`JobFactory::fits_script_sig_budget`]). The channel is left unchanged in both error
-    /// cases.
+    /// Returns [`ExtendedChannelError::ExtranoncePrefixTooLarge`] if the new extranonce prefix and
+    /// the channel's rollable extranonce would exceed [`MAX_EXTRANONCE_LEN`], or
+    /// [`ExtendedChannelError::ScriptSigSizeTooLarge`] if they would push the assembled coinbase
+    /// `scriptSig` past its budget (see [`JobFactory::fits_script_sig_budget`]). The channel is
+    /// left unchanged in both error cases.
     pub fn set_extranonce_prefix(
         &mut self,
         extranonce_prefix: AllocatedExtranoncePrefix,
@@ -386,8 +390,10 @@ impl ExtendedChannel {
     /// remain valid. Existing jobs retain their captured prefix bytes; new jobs use the updated
     /// prefix.
     ///
-    /// The channel is left unchanged if the resulting full extranonce exceeds
-    /// [`MAX_EXTRANONCE_LEN`] or the assembled coinbase `scriptSig` budget.
+    /// The channel is left unchanged and returns [`ExtendedChannelError::ExtranoncePrefixTooLarge`]
+    /// if the resulting full extranonce exceeds [`MAX_EXTRANONCE_LEN`], or
+    /// [`ExtendedChannelError::ScriptSigSizeTooLarge`] if it exceeds the assembled coinbase
+    /// `scriptSig` budget.
     ///
     /// Old prefix bytes share ownership of the same allocator slot while any future, active or
     /// past job uses them. A later `set_extranonce_prefix` rotation cannot release that slot
@@ -669,12 +675,13 @@ impl ExtendedChannel {
     /// Only meant to be used if REQUIRES_CUSTOM_WORK is NOT set on the connection this channel exists on.
     /// If this flag is set, on_set_custom_mining_job should be used instead.
     ///
-    /// Returns [`ExtendedChannelError::JobFactoryError`] wrapping
+    /// Returns [`ExtendedChannelError::ChainTipNotSet`] if `template.future_template` is `false`
+    /// and no chain tip is set, or [`ExtendedChannelError::JobFactoryError`] if job construction
+    /// fails (including wrapping
     /// [`JobFactoryError::ScriptSigSizeTooLarge`](crate::server::jobs::error::JobFactoryError::ScriptSigSizeTooLarge)
-    /// if the template's `coinbase_prefix` pushes the assembled coinbase `scriptSig` past
-    /// its budget. The constructor can only check against the spec's worst-case prefix (see
-    /// [`JobFactory::fits_script_sig_budget`]), so this is where an out-of-spec Template Provider
-    /// is caught.
+    /// when the template's `coinbase_prefix` pushes the assembled coinbase `scriptSig` past its
+    /// budget; the constructor can only check against the spec's worst-case prefix, see
+    /// [`JobFactory::fits_script_sig_budget`]).
     pub fn on_new_template(
         &mut self,
         template: NewTemplateOwned,
@@ -736,6 +743,10 @@ impl ExtendedChannel {
     ///
     /// Only meant to be used if REQUIRES_CUSTOM_WORK is NOT set on the connection this channel exists on.
     /// If this flag is set, on_set_custom_mining_job should be used instead.
+    ///
+    /// A job originating from `SetCustomMiningJob` belongs to a single extended channel rather
+    /// than a group channel, so passing one here is refused with
+    /// [`ExtendedChannelError::InvalidJobOrigin`], leaving the channel unchanged.
     ///
     /// A non-future job is mined against this channel's chain tip, so an `ntime_start` below the
     /// tip's (the group channel built it under an older tip than this channel's) is refused with
@@ -896,8 +907,8 @@ impl ExtendedChannel {
     /// `template_id` and sets it as the active job, see
     /// [`activate_future_job`](Self::activate_future_job).
     ///
-    /// If there are future jobs in the Job Store, but the template id is not found, returns an
-    /// error.
+    /// If there are future jobs in the Job Store, but the template id is not found, returns
+    /// [`ExtendedChannelError::TemplateIdNotFound`].
     ///
     /// All past jobs are cleared.
     ///
@@ -950,7 +961,9 @@ impl ExtendedChannel {
     /// accepting a custom job that would return the channel to an older one; see
     /// [`crate::PAST_PREV_HASHES`] for what that asks of the application.
     ///
-    /// Returns the job id of the new custom mining job.
+    /// Returns the job id of the new custom mining job, or
+    /// [`ExtendedChannelError::JobFactoryError`] if constructing the job from
+    /// `set_custom_mining_job` fails.
     ///
     /// To be used by a Sv2 Pool Server upon receiving a `SetCustomMiningJob` message.
     pub fn on_set_custom_mining_job(

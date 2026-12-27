@@ -22,10 +22,16 @@ pub trait Vardiff: Debug + Send + Sync {
     fn increment_shares_since_last_update(&mut self);
 
     /// Resets share count and timestamp for a new cycle.
+    ///
+    /// Returns [`VardiffError::TimeError`] if the system clock is earlier than
+    /// [`std::time::UNIX_EPOCH`].
     fn reset_counter(&mut self) -> Result<(), VardiffError>;
 
     /// Checks performance and potentially adjusts difficulty, returning the new
     /// hashrate if an update occurred.
+    ///
+    /// Returns [`VardiffError::TimeError`] if the system clock is earlier than
+    /// [`std::time::UNIX_EPOCH`].
     fn try_vardiff(
         &mut self,
         hashrate: f32,

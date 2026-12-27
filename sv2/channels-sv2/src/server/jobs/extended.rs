@@ -55,6 +55,8 @@ impl ExtendedJob {
     /// Creates a new job from a template.
     ///
     /// `additional_coinbase_outputs` are added to the coinbase outputs coming from the template.
+    /// Returns [`ExtendedJobError::FailedToDeserializeCoinbaseOutputs`] if the template's
+    /// coinbase outputs cannot be deserialized.
     pub fn from_template(
         template: NewTemplateOwned,
         extranonce_prefix: Vec<u8>,

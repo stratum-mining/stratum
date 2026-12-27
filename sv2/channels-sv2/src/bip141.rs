@@ -26,9 +26,7 @@ const MIN_COINBASE_TX_SUFFIX_LEN: usize = BIP141_WITNESS_LEN + LOCKTIME_LEN;
 
 #[derive(Debug)]
 pub enum StripBip141Error {
-    FailedToDeserializeCoinbaseVersion,
     FailedToDeserializeCoinbaseInputs,
-    FailedToDeserializeCoinbaseOutputs,
     FailedToDeserializeCoinbaseLockTime,
     FailedToDeserializeCoinbaseWitness,
     /// The coinbase carries the bip141 marker with a flag other than the only one BIP141 defines

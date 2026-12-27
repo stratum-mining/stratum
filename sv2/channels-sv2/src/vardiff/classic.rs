@@ -23,8 +23,8 @@ pub struct VardiffState {
 impl VardiffState {
     /// Creates a new `VardiffState` with the default minimum hashrate.
     ///
-    /// # Arguments
-    /// * `estimated_hashrate` - The initial hashrate estimate.
+    /// Returns [`VardiffError::TimeError`] if the system clock is earlier than
+    /// [`std::time::UNIX_EPOCH`].
     pub fn new() -> Result<Self, VardiffError> {
         Self::new_with_min(DEFAULT_MIN_HASHRATE)
     }
@@ -35,6 +35,9 @@ impl VardiffState {
     /// * `min_allowed_hashrate` - The minimum hashrate to enforce. A non-positive or non-finite
     ///   value is meaningless as a floor (and would reintroduce the division-by-zero that
     ///   [`Vardiff::try_vardiff`] guards against), so it falls back to the default.
+    ///
+    /// Returns [`VardiffError::TimeError`] if the system clock is earlier than
+    /// [`std::time::UNIX_EPOCH`].
     pub fn new_with_min(min_allowed_hashrate: f32) -> Result<Self, VardiffError> {
         let timestamp_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -84,6 +87,9 @@ impl Vardiff for VardiffState {
     }
 
     /// Resets the share counter and updates the timestamp to now.
+    ///
+    /// Returns [`VardiffError::TimeError`] if the system clock is earlier than
+    /// [`std::time::UNIX_EPOCH`].
     fn reset_counter(&mut self) -> Result<(), VardiffError> {
         let timestamp_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -101,7 +107,8 @@ impl Vardiff for VardiffState {
     ///
     /// It returns `Ok(Some(new_hashrate))` when an update occurs,
     /// `Ok(None)` when conditions don't warrant an update, and
-    /// `Err` for actual processing errors.
+    /// [`VardiffError::TimeError`] if the system clock is earlier than
+    /// [`std::time::UNIX_EPOCH`].
     fn try_vardiff(
         &mut self,
         hashrate: f32,

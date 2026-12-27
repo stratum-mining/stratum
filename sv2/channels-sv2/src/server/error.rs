@@ -27,7 +27,6 @@ pub enum ExtendedChannelError {
     /// above the `max_target` most recently accepted for the channel, which a `SetTarget` MUST
     /// NOT exceed (Sv2 spec §5.3.21); the channel is left unchanged.
     InvalidTarget,
-    RequestedMinExtranonceSizeTooLarge(&'static str),
     JobFactoryError(JobFactoryError),
     ChainTipNotSet,
     TemplateIdNotFound,
