@@ -1392,4 +1392,34 @@ mod tests {
         ));
         assert!(group_channel.get_future_job(1).is_none());
     }
+
+    #[test]
+    fn test_group_channel_rejects_full_extranonce_size_near_usize_max() {
+        for size in [usize::MAX, usize::MAX - 1, usize::MAX - 10, usize::MAX - 20] {
+            assert!(matches!(
+                GroupChannel::new_for_pool(1, size, true, "test".to_string()),
+                Err(GroupChannelError::ScriptSigSizeTooLarge)
+            ));
+            assert!(matches!(
+                GroupChannel::new_for_job_declaration_client(
+                    1,
+                    size,
+                    true,
+                    Some("test".to_string()),
+                    "miner".to_string(),
+                ),
+                Err(GroupChannelError::ScriptSigSizeTooLarge)
+            ));
+
+            let mut group_channel =
+                GroupChannel::new_for_pool(1, 32, true, "test".to_string()).unwrap();
+            group_channel.add_channel_id(7, 32).unwrap();
+            assert!(matches!(
+                group_channel.set_full_extranonce_size(size),
+                Err(GroupChannelError::ScriptSigSizeTooLarge)
+            ));
+            assert_eq!(group_channel.get_full_extranonce_size(), 32);
+            assert!(group_channel.get_channel_ids().any(|&id| id == 7));
+        }
+    }
 }

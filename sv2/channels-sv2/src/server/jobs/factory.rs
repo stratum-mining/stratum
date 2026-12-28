@@ -152,11 +152,9 @@ impl JobFactory {
     /// [`JobFactory::op_pushbytes_pool_miner_tag`] contributes to the coinbase `scriptSig`,
     /// including the `OP_PUSHBYTES` opcode.
     pub fn pool_miner_tag_size(&self) -> usize {
-        1 // OP_PUSHBYTES opcode
-            + 3 // "Sv2"
-            + 3 // three `/` delimiters
-            + self.pool_tag_string.as_ref().map_or(0, |s| s.len())
-            + self.miner_tag_string.as_ref().map_or(0, |s| s.len())
+        (1usize + 3 + 3) // OP_PUSHBYTES opcode + "Sv2" + three `/` delimiters
+            .saturating_add(self.pool_tag_string.as_ref().map_or(0, |s| s.len()))
+            .saturating_add(self.miner_tag_string.as_ref().map_or(0, |s| s.len()))
     }
 
     /// Returns the number of bytes of the coinbase `scriptSig` assembled by this factory, for a
@@ -175,9 +173,9 @@ impl JobFactory {
         full_extranonce_size: usize,
     ) -> usize {
         coinbase_prefix_size
-            + self.pool_miner_tag_size()
-            + 1 // OP_PUSHBYTES opcode for the extranonce
-            + full_extranonce_size
+            .saturating_add(self.pool_miner_tag_size())
+            .saturating_add(1) // OP_PUSHBYTES opcode for the extranonce
+            .saturating_add(full_extranonce_size)
     }
 
     /// Returns whether the coinbase `scriptSig` assembled by this factory fits within
@@ -630,7 +628,7 @@ impl JobFactory {
         // oversized prefix would otherwise yield a consensus-invalid coinbase, and past 252 bytes
         // it would also break the one-byte CompactSize assumption the prefix/suffix split indexes
         // rely on, silently mis-slicing the coinbase.
-        if m.coinbase_prefix.len() + full_extranonce_size > MAX_SCRIPT_SIG_SIZE {
+        if m.coinbase_prefix.len().saturating_add(full_extranonce_size) > MAX_SCRIPT_SIG_SIZE {
             return Err(JobFactoryError::ScriptSigSizeTooLarge);
         }
 
@@ -1240,6 +1238,43 @@ mod tests {
             job.unwrap_err(),
             JobFactoryError::ScriptSigSizeTooLarge
         ));
+    }
+
+    #[test]
+    fn test_script_sig_size_saturates_near_usize_max() {
+        let mut job_factory = JobFactory::new(true, Some("test".to_string()), None);
+
+        for size in [usize::MAX, usize::MAX - 1, usize::MAX - 10, usize::MAX - 20] {
+            assert_eq!(
+                job_factory.script_sig_size(MAX_COINBASE_PREFIX_SIZE, size),
+                usize::MAX
+            );
+            assert!(!job_factory.fits_script_sig_budget(size));
+
+            let custom = job_factory.new_custom_job(
+                1,
+                1,
+                vec![0u8; 32].try_into().unwrap(),
+                ChainTip::new([0u8; 32].into(), 0, 100),
+                template_with_coinbase_prefix(vec![0xab; 4]),
+                coinbase_reward_outputs(),
+                size,
+            );
+            assert!(matches!(
+                custom.unwrap_err(),
+                JobFactoryError::ScriptSigSizeTooLarge
+            ));
+
+            let extended = job_factory.new_extended_job_from_custom_job(
+                custom_job_with_coinbase_prefix(vec![0xab; 4]),
+                vec![0; 32],
+                size,
+            );
+            assert!(matches!(
+                extended.unwrap_err(),
+                JobFactoryError::ScriptSigSizeTooLarge
+            ));
+        }
     }
 
     #[test]
