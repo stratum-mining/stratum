@@ -81,6 +81,10 @@ pub struct WithNoise<B: IsBuffer> {
     // Size of the window the last `read_buf` returned, `0` once it is advanced or a frame step
     // ends it.
     window: usize,
+
+    // Whether the last transport round left part of a frame in either buffer. This tells those
+    // bytes apart from handshake bytes read before the first `next_handshake_frame` call.
+    unfinished_frame: bool,
 }
 
 /// The outcome of a decode round.
@@ -117,6 +121,10 @@ impl<B: IsBuffer> WithNoise<B> {
     /// On [`Decoded::Incomplete`], read from the stream into [`Self::read_buf`], report the read
     /// with [`Self::advance`], and call this method again until it returns a [`Decoded::Frame`].
     ///
+    /// A handshake starts a new session. If the last [`Self::next_transport_frame`] call left a
+    /// frame unfinished, everything buffered is dropped and its memory released, including bytes
+    /// read since that call. Otherwise bytes read before this call count towards the message.
+    ///
     /// Only a state that is waiting on its counterpart can be read for. An [`crate::Handshake`]
     /// in the [`noise_sv2::Initiator`] role has sent nothing yet, so nothing is coming back:
     ///
@@ -132,6 +140,9 @@ impl<B: IsBuffer> WithNoise<B> {
         &mut self,
     ) -> Result<Decoded<HandshakeMessage>> {
         self.window = 0;
+        if self.unfinished_frame || IsBuffer::is_empty(&self.noise_buffer) {
+            self.discard_frame();
+        }
         if self.missing(R::EXPECTED_MESSAGE_SIZE) {
             return Ok(Decoded::Incomplete);
         }
@@ -165,6 +176,15 @@ impl<B: IsBuffer> WithNoise<B> {
 
     fn expect(&mut self, size: usize) {
         self.missing_noise_b = size.saturating_sub(IsBuffer::len(&self.noise_buffer));
+    }
+
+    // Drops everything buffered and goes back to waiting for a header. Taking the data out of the
+    // buffers also releases the heap memory they grew into, which `truncate` would keep.
+    fn discard_frame(&mut self) {
+        self.sv2_buffer.get_data_owned();
+        self.noise_buffer.get_data_owned();
+        self.unfinished_frame = false;
+        self.expect(ENCRYPTED_SV2_FRAME_HEADER_SIZE);
     }
 
     /// Attempts to decode the next encrypted frame with the decrypting half of a completed
@@ -217,9 +237,10 @@ impl<B: IsBuffer> WithNoise<B> {
         let result = self.try_next_transport(decrypt);
 
         if result.is_err() {
-            self.sv2_buffer.truncate(0);
-            self.noise_buffer.truncate(0);
-            self.expect(ENCRYPTED_SV2_FRAME_HEADER_SIZE);
+            self.discard_frame();
+        } else {
+            self.unfinished_frame =
+                !IsBuffer::is_empty(&self.sv2_buffer) || !IsBuffer::is_empty(&self.noise_buffer);
         }
 
         result
@@ -333,6 +354,7 @@ impl WithNoise<Buffer> {
             sv2_buffer: Buffer::new(capacity),
             missing_noise_b: ENCRYPTED_SV2_FRAME_HEADER_SIZE,
             window: 0,
+            unfinished_frame: false,
         }
     }
 }
@@ -1535,5 +1557,166 @@ mod prop_tests {
             panic!("expected the handshake message");
         };
         assert_eq!(message.payload(), &first[..]);
+    }
+}
+
+#[cfg(all(test, feature = "noise_sv2"))]
+mod session_tests {
+    use super::*;
+    use crate::{
+        test_utils::{make_handshake_pair, make_transport_state_pair},
+        NoiseEncoder, TransportEncryptState,
+    };
+    use noise_sv2::{Responder, ELLSWIFT_ENCODING_SIZE};
+
+    const SMALL_PAYLOAD: [u8; 2] = [7; 2];
+    const LARGE_PAYLOAD_LEN: usize = 3 * SV2_FRAME_CHUNK_SIZE;
+
+    fn encrypt(sender: &mut TransportEncryptState, payload: &[u8]) -> Vec<u8> {
+        let mut plain = vec![0, 0, 1];
+        plain.extend_from_slice(&(payload.len() as u32).to_le_bytes()[..3]);
+        plain.extend_from_slice(payload);
+        let frame = SerializedFrame::<Vec<u8>>::from_bytes(plain).unwrap();
+        let encrypted = NoiseEncoder::new().encode_transport(frame, sender).unwrap();
+        AsRef::<[u8]>::as_ref(&encrypted).to_vec()
+    }
+
+    // Feeds `encrypted` into `decoder` a read window at a time and returns the outcome of the last
+    // round, which is `Incomplete` if the bytes run out before the frame is whole.
+    fn feed(
+        decoder: &mut NoiseDecoder,
+        mut state: TransportDecryptState,
+        encrypted: &[u8],
+    ) -> Result<Decrypted<crate::SerializedFrame>> {
+        let mut offset = 0;
+        loop {
+            let window = decoder.read_buf();
+            let n = window.len().min(encrypted.len() - offset);
+            window[..n].copy_from_slice(&encrypted[offset..offset + n]);
+            decoder.advance(n)?;
+            offset += n;
+
+            match decoder.next_transport_frame(state)? {
+                Decrypted::Incomplete(next) if offset < encrypted.len() => state = next,
+                decrypted => return Ok(decrypted),
+            }
+        }
+    }
+
+    // Leaves `decoder` with only the first `received` encrypted bytes of a frame.
+    fn abandon_frame(decoder: &mut NoiseDecoder, payload: &[u8], received: usize) {
+        let (mut sender, receiver) = make_transport_state_pair();
+        let encrypted = encrypt(&mut sender, payload);
+        assert!(matches!(
+            feed(decoder, receiver, &encrypted[..received]),
+            Ok(Decrypted::Incomplete(_))
+        ));
+    }
+
+    // Runs a handshake whose first message is read through `decoder`, on the responder side.
+    fn handshake(decoder: &mut NoiseDecoder) -> (TransportEncryptState, TransportDecryptState) {
+        let (initiator, responder) = make_handshake_pair();
+        let (first, initiator) = initiator.step_0().unwrap();
+
+        assert!(matches!(
+            decoder.next_handshake_frame::<Responder>(),
+            Ok(Decoded::Incomplete)
+        ));
+        assert_eq!(decoder.read_len(), ELLSWIFT_ENCODING_SIZE);
+        decoder.read_buf().copy_from_slice(first.payload());
+        decoder.advance(ELLSWIFT_ENCODING_SIZE).unwrap();
+        let Ok(Decoded::Frame(first)) = decoder.next_handshake_frame::<Responder>() else {
+            panic!("expected the handshake message");
+        };
+
+        let (second, responder) = responder
+            .step_1(first.payload().try_into().unwrap())
+            .unwrap();
+        let (initiator, _) = initiator
+            .step_2(second.payload().try_into().unwrap())
+            .unwrap();
+        (initiator.split().0, responder.split().1)
+    }
+
+    // Decodes a small frame and checks that neither the frame nor `sv2_buffer` holds more memory
+    // than that frame needs.
+    fn assert_decodes_like_new(
+        decoder: &mut NoiseDecoder,
+        mut sender: TransportEncryptState,
+        receiver: TransportDecryptState,
+    ) {
+        let encrypted = encrypt(&mut sender, &SMALL_PAYLOAD);
+        let Ok(Decrypted::Frame(frame, _)) = feed(decoder, receiver, &encrypted) else {
+            panic!("expected the frame of the current session");
+        };
+        assert_eq!(&frame.as_bytes()[Header::SIZE..], &SMALL_PAYLOAD);
+
+        // Without a pool, the frame takes over the allocation it was decoded into.
+        #[cfg(not(feature = "with_buffer_pool"))]
+        assert!(frame.into_bytes().capacity() < SV2_FRAME_CHUNK_SIZE);
+
+        // The frame took all the memory of the buffer with it, and new memory is zeroed.
+        let unwritten = decoder.sv2_buffer.reserve(SV2_FRAME_CHUNK_SIZE);
+        assert!(unwritten.iter().all(|byte| *byte == 0));
+    }
+
+    /// A handshake starts a new session, so the header decrypted in the previous one is not part
+    /// of the next frame.
+    #[test]
+    fn a_new_handshake_drops_the_decrypted_header_of_an_unfinished_frame() {
+        let mut decoder = NoiseDecoder::with_capacity(0);
+        abandon_frame(
+            &mut decoder,
+            &SMALL_PAYLOAD,
+            ENCRYPTED_SV2_FRAME_HEADER_SIZE,
+        );
+
+        let (sender, receiver) = handshake(&mut decoder);
+        assert_decodes_like_new(&mut decoder, sender, receiver);
+    }
+
+    /// Encrypted payload bytes buffered in the previous session are not part of the handshake
+    /// message that follows them.
+    #[test]
+    fn a_new_handshake_drops_the_encrypted_payload_of_an_unfinished_frame() {
+        let mut decoder = NoiseDecoder::with_capacity(0);
+        abandon_frame(
+            &mut decoder,
+            &SMALL_PAYLOAD,
+            ENCRYPTED_SV2_FRAME_HEADER_SIZE + 1,
+        );
+
+        let (sender, receiver) = handshake(&mut decoder);
+        assert_decodes_like_new(&mut decoder, sender, receiver);
+    }
+
+    /// The memory a large unfinished frame took is released by the next handshake. The buffers
+    /// have no pool capacity, so that memory is on the heap with and without `with_buffer_pool`.
+    #[test]
+    fn a_new_handshake_releases_the_memory_of_an_unfinished_frame() {
+        let mut decoder = NoiseDecoder::with_capacity(0);
+        abandon_frame(
+            &mut decoder,
+            &vec![0xab; LARGE_PAYLOAD_LEN],
+            ENCRYPTED_SV2_FRAME_HEADER_SIZE + 2 * SV2_FRAME_CHUNK_SIZE,
+        );
+
+        let (sender, receiver) = handshake(&mut decoder);
+        assert_decodes_like_new(&mut decoder, sender, receiver);
+    }
+
+    /// The memory a large frame took is released by the round that fails to decrypt it, before any
+    /// handshake.
+    #[test]
+    fn a_failed_round_releases_the_memory_of_its_frame() {
+        let (mut sender, receiver) = make_transport_state_pair();
+        let mut encrypted = encrypt(&mut sender, &vec![0xab; LARGE_PAYLOAD_LEN]);
+        encrypted[ENCRYPTED_SV2_FRAME_HEADER_SIZE + SV2_FRAME_CHUNK_SIZE] ^= 0x01;
+
+        let mut decoder = NoiseDecoder::with_capacity(0);
+        assert!(feed(&mut decoder, receiver, &encrypted).is_err());
+
+        let (sender, receiver) = make_transport_state_pair();
+        assert_decodes_like_new(&mut decoder, sender, receiver);
     }
 }

@@ -81,23 +81,14 @@ impl Buffer for BufferFromSystemMemory {
         self.reserved = 0;
     }
 
-    // Splits off the written portion of the buffer, returning it as a new `Vec<u8>`. Swaps the
-    // internal buffer with a newly allocated empty one, effectively returning ownership of the
-    // written data while resetting the internal buffer for future use.
+    // Returns the written portion of the buffer together with its whole allocation. The buffer is
+    // left empty and holds no memory until the next reservation.
     #[inline]
     fn get_data_owned(&mut self) -> Vec<u8> {
-        // Split the internal buffer at the cursor position
-        let mut tail = self.inner.split_off(self.cursor);
-
-        // Swap the data after the cursor (tail) with the remaining buffer
-        core::mem::swap(&mut tail, &mut self.inner);
-
-        // Move ownership of the buffer content up to the cursor, resetting the internal buffer
-        // state for future writes
-        let head = tail;
+        self.inner.truncate(self.cursor);
         self.cursor = 0;
         self.reserved = 0;
-        head
+        core::mem::take(&mut self.inner)
     }
 
     // Returns the portion of the internal buffer that has been committed, up to the cursor.
