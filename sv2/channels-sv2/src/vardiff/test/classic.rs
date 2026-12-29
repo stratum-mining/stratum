@@ -188,3 +188,17 @@ fn test_new_with_min_rejects_unusable_floor() {
         );
     }
 }
+
+// The field and `set_shares_since_last_update` are public, so the counter can sit at
+// `u32::MAX` without 2^32 shares; one more share must not wrap it to 0 or panic.
+#[test]
+fn test_increment_saturates_at_u32_max_classic() {
+    let mut vardiff = new_test_vardiff_state().expect("Failed to create VardiffState");
+    vardiff.set_shares_since_last_update(u32::MAX - 1);
+
+    vardiff.increment_shares_since_last_update();
+    assert_eq!(vardiff.shares_since_last_update(), u32::MAX);
+
+    vardiff.increment_shares_since_last_update();
+    assert_eq!(vardiff.shares_since_last_update(), u32::MAX);
+}
