@@ -1010,6 +1010,30 @@ mod tests {
     }
 
     #[test]
+    fn test_full_extranonce_size_budget_check_does_not_overflow() {
+        let tag = || "test".to_string();
+        let mut group_channel = GroupChannel::new_for_pool(1, 32, true, tag()).unwrap();
+        group_channel.add_channel_id(1, 32).unwrap();
+
+        for size in [1 << 31, usize::MAX - 30, usize::MAX - 10, usize::MAX] {
+            assert!(matches!(
+                GroupChannel::new_for_pool(1, size, true, tag()),
+                Err(GroupChannelError::ScriptSigSizeTooLarge)
+            ));
+            assert!(matches!(
+                GroupChannel::new_for_job_declaration_client(1, size, true, Some(tag()), tag()),
+                Err(GroupChannelError::ScriptSigSizeTooLarge)
+            ));
+            assert!(matches!(
+                group_channel.set_full_extranonce_size(size),
+                Err(GroupChannelError::ScriptSigSizeTooLarge)
+            ));
+            assert_eq!(group_channel.get_full_extranonce_size(), 32);
+            assert!(group_channel.has_channel_id(1));
+        }
+    }
+
+    #[test]
     fn test_on_new_template_rejects_oversized_script_sig() {
         let group_channel_id = 1;
         let full_extranonce_size = 32;
