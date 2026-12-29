@@ -32,7 +32,7 @@ cargo +nightly fuzz run <target-name>
 Example:
 
 ```sh
-cargo +nightly fuzz run deserialize_setup_connection
+cargo +nightly fuzz run end_to_end_serialization_for_frames
 ```
 
 Artifacts and crash cases are written to:
