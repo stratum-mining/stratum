@@ -295,6 +295,11 @@ impl GroupChannel {
     /// budget. The constructor can only check against the spec's worst-case prefix (see
     /// [`JobFactory::fits_script_sig_budget`]), so this is where an out-of-spec Template Provider
     /// is caught.
+    ///
+    /// Returns [`GroupChannelError::JobFactoryError`] wrapping
+    /// [`JobFactoryError::InvalidTemplate`](crate::server::jobs::error::JobFactoryError::InvalidTemplate)
+    /// if the full coinbase transaction is larger than the 65535 bytes
+    /// `SubmitSolution.coinbase_tx` holds. The group channel is left unchanged.
     pub fn on_new_template(
         &mut self,
         template: NewTemplateOwned,
@@ -1391,5 +1396,115 @@ mod tests {
             ))
         ));
         assert!(group_channel.get_future_job(1).is_none());
+    }
+
+    #[test]
+    fn test_on_new_template_bounds_coinbase_size() {
+        use crate::extranonce_manager::AllocatedExtranoncePrefix;
+        use crate::server::jobs::factory::tests::template_with_coinbase_size;
+        use crate::server::share_accounting::ShareValidationResult;
+        use crate::server::standard::StandardChannel;
+        use binary_sv2::B064K;
+        use bitcoin::Target;
+        use mining_sv2::SubmitSharesStandardOwned;
+
+        let mut group_channel = GroupChannel::new(1, 32, true, None, None).unwrap();
+        group_channel.set_chain_tip(ChainTip::new([0u8; 32].into(), 0x207fffff, 1745596910));
+
+        let (template, outputs) = template_with_coinbase_size(65535);
+        group_channel
+            .on_new_template(template.clone(), outputs.clone())
+            .unwrap();
+        let active_job = group_channel.get_active_job().unwrap().clone();
+        let assembled = [
+            active_job.get_coinbase_tx_prefix_with_bip141(),
+            vec![0; 32],
+            active_job.get_coinbase_tx_suffix_with_bip141(),
+        ]
+        .concat();
+        assert_eq!(assembled.len(), 65535);
+        assert!(B064K::try_from(assembled.as_slice()).is_ok());
+
+        let mut member = StandardChannel::new_for_pool(
+            2,
+            "user_identity".to_string(),
+            AllocatedExtranoncePrefix::for_test(vec![0; 32]).unwrap(),
+            Target::from_le_bytes([0xff; 32]),
+            1.0,
+            100,
+            1.0,
+            String::new(),
+            None,
+        )
+        .unwrap();
+        group_channel.add_channel_id(2, 32).unwrap();
+        member
+            .on_set_new_prev_hash(SetNewPrevHash {
+                template_id: template.template_id,
+                prev_hash: [0u8; 32].into(),
+                ntime_start: 1745596910,
+                n_bits: 0x207fffff,
+                target: [0u8; 32].into(),
+            })
+            .unwrap();
+        member.on_group_channel_job(active_job.clone()).unwrap();
+
+        let share = SubmitSharesStandardOwned {
+            channel_id: 2,
+            sequence_number: 0,
+            job_id: active_job.get_job_id(),
+            nonce: 2,
+            ntime: 1745596910,
+            version: template.version,
+        };
+        let Ok(ShareValidationResult::BlockFound(_, Some(template_id), coinbase)) =
+            member.validate_share(share)
+        else {
+            panic!("expected BlockFound");
+        };
+        assert_eq!(template_id, template.template_id);
+        assert_eq!(coinbase.len(), 65535);
+        assert!(B064K::try_from(coinbase.as_slice()).is_ok());
+
+        let future_template = NewTemplate {
+            template_id: 2,
+            future_template: true,
+            ..template
+        };
+        group_channel
+            .on_new_template(future_template.clone(), outputs.clone())
+            .unwrap();
+        let future_job = group_channel.get_future_job(2).unwrap().clone();
+
+        let (oversized_template, oversized_outputs) = template_with_coinbase_size(65536);
+        for future in [false, true] {
+            let oversized = NewTemplate {
+                template_id: 3,
+                future_template: future,
+                ..oversized_template.clone()
+            };
+            assert!(matches!(
+                group_channel.on_new_template(oversized, oversized_outputs.clone()),
+                Err(GroupChannelError::JobFactoryError(
+                    JobFactoryError::InvalidTemplate(_)
+                ))
+            ));
+        }
+        assert_eq!(
+            group_channel.get_active_job().unwrap().get_job_message(),
+            active_job.get_job_message()
+        );
+        assert_eq!(
+            group_channel.get_future_job(2).unwrap().get_job_message(),
+            future_job.get_job_message()
+        );
+        assert_eq!(group_channel.get_future_job_id_from_template_id(2), Some(2));
+        assert_eq!(group_channel.get_future_job_id_from_template_id(3), None);
+        assert!(group_channel.get_future_job(3).is_none());
+
+        group_channel
+            .on_new_template(future_template, outputs)
+            .unwrap();
+        assert_eq!(group_channel.get_future_job_id_from_template_id(2), Some(3));
     }
 }
