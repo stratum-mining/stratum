@@ -129,6 +129,9 @@ impl StandardChannel {
     ///
     /// `max_past_jobs` caps the past jobs retained under the current chain tip. `None` and
     /// `Some(0)` both select the crate default.
+    ///
+    /// If the request is refused, `extranonce_prefix` is freed right away, so its index can be
+    /// allocated again without waiting for later `prev_hash` changes.
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_pool(
         channel_id: u32,
@@ -173,6 +176,9 @@ impl StandardChannel {
     ///
     /// `max_past_jobs` caps the past jobs retained under the current chain tip. `None` and
     /// `Some(0)` both select the crate default.
+    ///
+    /// If the request is refused, `extranonce_prefix` is freed right away, so its index can be
+    /// allocated again without waiting for later `prev_hash` changes.
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_job_declaration_client(
         channel_id: u32,
@@ -216,8 +222,11 @@ impl StandardChannel {
     ) -> Result<Self, StandardChannelError> {
         // see OpenChannelInvalidMaxTarget
         if requested_max_target == Target::ZERO {
-            return Err(StandardChannelError::OpenChannelInvalidMaxTarget(
-                ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
+            return Err(Self::refuse(
+                extranonce_prefix,
+                StandardChannelError::OpenChannelInvalidMaxTarget(
+                    ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
+                ),
             ));
         }
 
@@ -225,8 +234,11 @@ impl StandardChannel {
             match hash_rate_to_target(nominal_hashrate.into(), expected_share_per_minute.into()) {
                 Ok(target_u256) => target_u256,
                 Err(_) => {
-                    return Err(StandardChannelError::OpenChannelInvalidNominalHashrate(
-                        ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE,
+                    return Err(Self::refuse(
+                        extranonce_prefix,
+                        StandardChannelError::OpenChannelInvalidNominalHashrate(
+                            ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE,
+                        ),
                     ));
                 }
             };
@@ -237,7 +249,10 @@ impl StandardChannel {
         let target = calculated_target.min(requested_max_target);
 
         if extranonce_prefix.len() > MAX_EXTRANONCE_LEN as usize {
-            return Err(StandardChannelError::ExtranoncePrefixTooLarge);
+            return Err(Self::refuse(
+                extranonce_prefix,
+                StandardChannelError::ExtranoncePrefixTooLarge,
+            ));
         }
 
         let job_factory = JobFactory::new(true, pool_tag_string, miner_tag_string);
@@ -246,7 +261,10 @@ impl StandardChannel {
         // the exact size is re-checked against each actual template in `JobFactory::coinbase`.
         // standard channels have no rollable extranonce, so the prefix is the full extranonce
         if !job_factory.fits_script_sig_budget(extranonce_prefix.len()) {
-            return Err(StandardChannelError::ScriptSigSizeTooLarge);
+            return Err(Self::refuse(
+                extranonce_prefix,
+                StandardChannelError::ScriptSigSizeTooLarge,
+            ));
         }
 
         // fall back to the default when the caller has no opinion: `None`, or `Some(0)`, which
@@ -276,6 +294,13 @@ impl StandardChannel {
             job_factory,
             chain_tip: None,
         })
+    }
+
+    // a refused prefix never belonged to a channel, so it is freed right away instead of
+    // staying reserved like the prefix of a closed channel
+    fn refuse<E>(extranonce_prefix: ExtranoncePrefix, err: E) -> E {
+        extranonce_prefix.release_unused();
+        err
     }
 
     /// Returns the unique channel ID for this channel.
@@ -312,7 +337,10 @@ impl StandardChannel {
         extranonce_prefix: AllocatedExtranoncePrefix,
     ) -> Result<(), StandardChannelError> {
         if extranonce_prefix.len() > MAX_EXTRANONCE_LEN as usize {
-            return Err(StandardChannelError::ExtranoncePrefixTooLarge);
+            return Err(Self::refuse(
+                extranonce_prefix.into(),
+                StandardChannelError::ExtranoncePrefixTooLarge,
+            ));
         }
 
         // re-run the constructor's invariant: a prefix that is individually valid can still push
@@ -321,7 +349,10 @@ impl StandardChannel {
             .job_factory
             .fits_script_sig_budget(extranonce_prefix.len())
         {
-            return Err(StandardChannelError::ScriptSigSizeTooLarge);
+            return Err(Self::refuse(
+                extranonce_prefix.into(),
+                StandardChannelError::ScriptSigSizeTooLarge,
+            ));
         }
 
         let retired_extranonce_prefix =
@@ -4888,5 +4919,78 @@ mod tests {
                 Ok(ShareValidationResult::Valid(_))
             ));
         }
+    }
+
+    // Regression test for #2577: requests refused by the constructor must not use up allocator
+    // capacity, while the prefix of a channel that was opened and then closed stays reserved.
+    #[test]
+    fn refused_open_requests_do_not_reserve_prefixes() {
+        let max_channels = 2;
+        let mut allocator = ExtranonceAllocator::new(vec![], 32, max_channels, 0, [0; 16]).unwrap();
+        allocator.set_prev_hash([1u8; 32].into());
+        let open_max_target = Target::from_le_bytes([0xff; 32]);
+
+        for _ in 0..10 {
+            let prefix = allocator.allocate_standard().unwrap();
+            assert!(matches!(
+                StandardChannel::new_for_pool(
+                    1,
+                    "u".to_string(),
+                    prefix,
+                    Target::ZERO,
+                    100.0,
+                    10,
+                    1.0,
+                    String::new(),
+                    None
+                ),
+                Err(StandardChannelError::OpenChannelInvalidMaxTarget(_))
+            ));
+
+            let prefix = allocator.allocate_standard().unwrap();
+            assert!(matches!(
+                StandardChannel::new_for_job_declaration_client(
+                    1,
+                    "u".to_string(),
+                    prefix,
+                    open_max_target,
+                    f32::NAN,
+                    10,
+                    1.0,
+                    None,
+                    String::new(),
+                    None
+                ),
+                Err(StandardChannelError::OpenChannelInvalidNominalHashrate(_))
+            ));
+        }
+        assert_eq!(allocator.reserved_count(), 0);
+
+        let mut channels = Vec::new();
+        for _ in 0..max_channels {
+            let prefix = allocator.allocate_standard().unwrap();
+            channels.push(
+                StandardChannel::new_for_pool(
+                    1,
+                    "u".to_string(),
+                    prefix,
+                    open_max_target,
+                    100.0,
+                    10,
+                    1.0,
+                    String::new(),
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+
+        // a closed channel still keeps its prefix reserved
+        drop(channels);
+        assert_eq!(allocator.reserved_count(), max_channels);
+        assert!(matches!(
+            allocator.allocate_standard(),
+            Err(ExtranonceAllocatorError::CapacityExhausted)
+        ));
     }
 }

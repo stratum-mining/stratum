@@ -93,7 +93,9 @@ pub struct ExtranonceAllocator {
     local_prefix_bytes: Vec<u8>,
     total_extranonce_len: u8,
     /// Indices that cannot be allocated: held by a prefix, or dropped and not released yet.
-    allocation_bitmap: BitVector,
+    /// `Arc` so each outstanding prefix can hold a `Weak` reference and free its own index
+    /// when a channel constructor refuses it before the prefix ever belonged to a channel.
+    allocation_bitmap: Arc<BitVector>,
     /// Indices whose prefix was dropped since the newest entry of `prev_hashes` was added.
     ///
     /// `Arc` so each outstanding [`AllocatedExtranoncePrefix`] can hold a
@@ -254,6 +256,8 @@ impl ExtranonceAllocator {
             self.upstream_prefix_len(),
             self.build_extended_prefix(idx),
             Arc::downgrade(&self.dropped_bitmap),
+            #[cfg(not(feature = "no_std"))]
+            Arc::downgrade(&self.allocation_bitmap),
         ))
     }
 
@@ -281,6 +285,8 @@ impl ExtranonceAllocator {
             self.upstream_prefix_len(),
             self.build_standard_prefix(idx),
             Arc::downgrade(&self.dropped_bitmap),
+            #[cfg(not(feature = "no_std"))]
+            Arc::downgrade(&self.allocation_bitmap),
         ))
     }
 
@@ -558,7 +564,7 @@ impl ExtranonceAllocator {
             return Err(ExtranonceAllocatorError::PrefixExceedsTotalLength);
         }
 
-        let allocation_bitmap = BitVector::new(max_channels as usize);
+        let allocation_bitmap = Arc::new(BitVector::new(max_channels as usize));
         let dropped_bitmap = Arc::new(BitVector::new(max_channels as usize));
 
         Ok(Self {
