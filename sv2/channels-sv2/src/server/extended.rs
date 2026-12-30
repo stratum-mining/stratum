@@ -1109,15 +1109,18 @@ impl ExtendedChannel {
         // - full extranonce
         // - job coinbase_tx_suffix
         // - job merkle_path
-        let merkle_root: [u8; 32] = merkle_root_from_path(
+        let Some(merkle_root) = merkle_root_from_path(
             &job.get_coinbase_tx_prefix_without_bip141(),
             &job.get_coinbase_tx_suffix_without_bip141(),
             full_extranonce.as_ref(),
             job.get_merkle_path().as_slice(),
-        )
-        .ok_or(ShareValidationError::Invalid(
-            ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE,
-        ))?;
+        ) else {
+            self.share_accounting
+                .increment_rejected_shares(ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE);
+            return Err(ShareValidationError::Invalid(
+                ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE,
+            ));
+        };
 
         let chain_tip = self
             .chain_tip
@@ -1323,7 +1326,7 @@ mod tests {
         ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
         ERROR_CODE_SUBMIT_SHARES_DIFFICULTY_TOO_LOW,
         ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT,
-        ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
+        ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE, ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
     };
     use std::convert::TryInto;
     use template_distribution_sv2::{
@@ -5928,5 +5931,86 @@ mod tests {
                 Ok(ShareValidationResult::Valid(_))
             ));
         }
+    }
+
+    #[test]
+    fn share_refused_for_missing_merkle_root_is_counted() {
+        let chain_tip = prebuilt_job_chain_tip();
+        let max_target = Target::from_le_bytes([0xff; 32]);
+        let share = |job_id: u32, ntime: u32| SubmitSharesExtended {
+            channel_id: 1,
+            sequence_number: 0,
+            job_id,
+            nonce: 0,
+            ntime,
+            version: 536870912,
+            extranonce: vec![1, 0, 0, 0, 0, 0, 0, 0].try_into().unwrap(),
+        };
+        // bytes that are a coinbase only while the 32-byte extranonce slot is zero: the slot is
+        // the txid of the outpoint the input spends, which a coinbase has all zero
+        let missing_root_job = || PrebuiltJob {
+            ntime_start: Some(chain_tip.ntime_start()),
+            version: 536870912,
+            coinbase_tx_prefix: vec![2, 0, 0, 0, 1].try_into().unwrap(),
+            coinbase_tx_suffix: vec![
+                255, 255, 255, 255, 4, 3, 16, 32, 48, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 1, 81, 0, 0, 0, 0,
+            ]
+            .try_into()
+            .unwrap(),
+            merkle_path: vec![].try_into().unwrap(),
+        };
+        let assert_counted = |channel: &mut ExtendedChannel, job_id: u32| {
+            assert!(matches!(
+                channel.validate_share(share(job_id, chain_tip.ntime_start())),
+                Err(ShareValidationError::Invalid(
+                    ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE
+                ))
+            ));
+            let accounting = channel.get_share_accounting();
+            assert_eq!(accounting.get_rejected_shares_count(), 1);
+            assert_eq!(
+                accounting.get_rejected_shares_error_count(ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE),
+                1
+            );
+            let rejected: Vec<_> = accounting.get_rejected_shares().collect();
+            assert_eq!(
+                rejected.as_slice(),
+                &[(ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE, 1)]
+            );
+        };
+
+        // on_prebuilt_job checks the bytes around a slot of zero bytes, so this job is taken
+        let mut channel = prebuilt_job_channel();
+        channel.set_target(max_target).unwrap();
+        channel.set_chain_tip(chain_tip.clone());
+        let job_id = channel.on_prebuilt_job(missing_root_job()).unwrap();
+        assert_counted(&mut channel, job_id);
+
+        // on_group_channel_job takes a group job without comparing the full extranonce size it
+        // was built for with this channel's
+        let mut group_channel = GroupChannel::new_for_pool(99, 32, true, String::new()).unwrap();
+        group_channel.set_chain_tip(chain_tip.clone());
+        let group_job_id = group_channel.on_prebuilt_job(missing_root_job()).unwrap();
+        let mut channel = ExtendedChannel::new(
+            1,
+            "user_identity".to_string(),
+            ExtranoncePrefix::from_wire(vec![0; 16]).unwrap(),
+            max_target,
+            1.0,
+            true,
+            8,
+            100,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        channel.set_chain_tip(chain_tip.clone());
+        channel
+            .on_group_channel_job(group_channel.get_active_job().unwrap().clone())
+            .unwrap();
+        assert_counted(&mut channel, group_job_id);
     }
 }
