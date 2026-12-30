@@ -81,8 +81,8 @@ impl JobOrigin {
 /// `ntime_start` is the message's own field, with its meaning (§5.3.16): unset, the job is a
 /// future job (§5.1.3) that the channel's `activate_future_job` activates with the `ntime_start`
 /// of the chain tip it is for; set, the job is active under the channel's current chain tip and
-/// its shares are bounded by the given `ntime_start`, which `on_prebuilt_job` refuses below the
-/// tip's.
+/// its shares are bounded from below by the given `ntime_start`, which `on_prebuilt_job` refuses
+/// below the tip's.
 #[derive(Clone, Debug)]
 pub struct PrebuiltJob {
     /// The nTime hashing starts at, see `NewExtendedMiningJob.ntime_start`: unset for a future

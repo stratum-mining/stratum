@@ -918,8 +918,8 @@ impl ExtendedChannel {
         }
 
         // consensus caps block timestamps at ~2h in the future; the allowance is anchored at the
-        // receipt of the message that supplied ntime_start, since this crate has no clock (see
-        // MAX_FUTURE_BLOCK_TIME)
+        // receipt of the message that supplied ntime_start, since client channels have no clock
+        // (see MAX_FUTURE_BLOCK_TIME)
         if share.ntime > job_ntime_start.saturating_add(MAX_FUTURE_BLOCK_TIME) {
             return Err(ShareValidationError::Invalid(
                 ERROR_CODE_SUBMIT_SHARES_INVALID_SHARE,
