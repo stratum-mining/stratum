@@ -613,10 +613,11 @@ impl<T: Buffer> BufferPool<T> {
                     if raw_len > 0 {
                         self.inner_memory
                             .prepend_raw_data(self.system_memory.frame());
-                        self.system_memory.get_data_owned();
                     } else {
                         self.inner_memory.reset();
                     }
+                    // Releases the heap memory, which back mode does not use.
+                    self.system_memory.get_data_owned();
                     self.mode = PoolMode::Back;
                     self.pool_back.reset();
                 }
