@@ -99,7 +99,7 @@ impl Message {
     /// Deserializing a [`Message`] with serde, such as through `serde_json::from_str`, skips this
     /// check.
     pub fn decode(line: &str) -> Result<Message, DecodeError> {
-        if tree_size(line) > 4 * line.len() + 4096 {
+        if tree_size(line) > 4 * line.len() as u64 + 4096 {
             return Err(DecodeError::new(DecodeErrorKind::TooDense));
         }
         let raw: RawEnvelope =
@@ -131,7 +131,7 @@ impl RpcResponse {
 }
 
 /// An upper estimate of the bytes the [`Value`] trees of `line` take, without their strings.
-fn tree_size(line: &str) -> usize {
+fn tree_size(line: &str) -> u64 {
     let mut size = 0;
     let mut bytes = line.bytes();
     while let Some(byte) = bytes.next() {
