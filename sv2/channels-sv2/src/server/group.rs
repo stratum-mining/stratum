@@ -201,8 +201,10 @@ impl GroupChannel {
         self.group_channel_id
     }
 
-    /// Set the full extranonce size for this group channel.
-    /// Also clears all channel IDs, as no channels can belong to the same group while having different `full_extranonce_size`s.
+    /// Sets the full extranonce size for this group channel.
+    ///
+    /// Changing the size clears all channel IDs because every member must use the same size.
+    /// Setting the current size preserves group membership.
     ///
     /// Returns [`GroupChannelError::ScriptSigSizeTooLarge`] if the new size would push the
     /// assembled coinbase `scriptSig` past its budget (see
