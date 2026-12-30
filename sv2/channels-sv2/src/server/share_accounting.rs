@@ -92,6 +92,7 @@ pub enum ShareValidationError {
 #[derive(Clone, Debug)]
 pub struct ShareAccounting {
     last_share_sequence_number: u32,
+    last_share_work: f64,
     shares_accepted: u32,
     rejected_shares: HashMap<String, u32>,
     share_work_sum: f64,
@@ -122,6 +123,7 @@ impl ShareAccounting {
     pub fn new(share_batch_size: usize, seen_shares_budget: usize) -> Self {
         Self {
             last_share_sequence_number: 0,
+            last_share_work: 0.0,
             shares_accepted: 0,
             rejected_shares: HashMap::new(),
             share_work_sum: 0.0,
@@ -167,6 +169,7 @@ impl ShareAccounting {
         share_hash: Hash,
     ) {
         self.last_share_sequence_number = share_sequence_number;
+        self.last_share_work = share_work;
         self.shares_accepted = self.shares_accepted.saturating_add(1);
         self.share_work_sum += share_work;
         self.seen_shares.insert(share_hash);
@@ -247,6 +250,18 @@ impl ShareAccounting {
     /// Returns the sequence number of the last accepted share.
     pub fn get_last_share_sequence_number(&self) -> u32 {
         self.last_share_sequence_number
+    }
+
+    /// Returns the work credited to the last accepted share, or `0.0` before any share has been
+    /// accepted.
+    ///
+    /// For an ordinary accepted share ([`ShareValidationResult::Valid`]) this equals the job's
+    /// target difficulty. For a [`ShareValidationResult::BlockFound`] whose hash meets the
+    /// network target without meeting the job target, this equals the network difficulty —
+    /// matching the exact amount added to [`get_share_work_sum`](Self::get_share_work_sum) and
+    /// [`get_last_batch_work_sum`](Self::get_last_batch_work_sum).
+    pub fn get_last_share_work(&self) -> f64 {
+        self.last_share_work
     }
 
     /// Returns the number of shares accepted in the last batch.
@@ -385,6 +400,24 @@ impl ShareAccounting {
 mod tests {
     use super::ShareAccounting;
     use bitcoin::hashes::Hash as _;
+
+    #[test]
+    fn last_share_work_tracks_each_accepted_share() {
+        let mut accounting = ShareAccounting::new(10, 1_200);
+        assert_eq!(accounting.get_last_share_work(), 0.0);
+
+        let hash = |i: u8| bitcoin::hashes::sha256d::Hash::from_byte_array([i; 32]);
+
+        accounting.update_share_accounting(12.5, 1, hash(1));
+        assert_eq!(accounting.get_last_share_work(), 12.5);
+
+        accounting.increment_rejected_shares("difficulty-too-low");
+        assert_eq!(accounting.get_last_share_work(), 12.5);
+
+        accounting.update_share_accounting(0.25, 2, hash(2));
+        assert_eq!(accounting.get_last_share_work(), 0.25);
+        assert_eq!(accounting.get_share_work_sum(), 12.75);
+    }
 
     #[test]
     fn rejected_shares_are_tracked_by_error_code() {

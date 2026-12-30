@@ -474,8 +474,15 @@ impl StandardChannel {
     ///
     /// A job keeps the channel target it was created or activated with, so after
     /// [`set_target`](Self::set_target) the active job and the retained past jobs may be worth
-    /// different targets. This is the target an accepted share must be credited at;
-    /// [`get_target`](Self::get_target) applies to jobs created or activated from now on.
+    /// different targets. [`get_target`](Self::get_target) applies to jobs created or activated
+    /// from now on.
+    ///
+    /// An ordinary accepted share ([`ShareValidationResult::Valid`]) is credited at this target,
+    /// but a [`ShareValidationResult::BlockFound`] whose hash meets the network target without
+    /// meeting the job target is credited at the network target instead (see
+    /// [`validate_share`](Self::validate_share)). Callers keeping a per-share ledger should read
+    /// [`ShareAccounting::get_last_share_work`] after `validate_share` accepts a share rather than
+    /// assuming the credit always equals `get_job_target`.
     pub fn get_job_target(&self, job_id: u32) -> Option<&Target> {
         self.job_id_to_target.get(&job_id)
     }
@@ -1711,11 +1718,12 @@ mod tests {
             .unwrap();
 
         let active_standard_job = standard_channel.get_active_job().unwrap();
+        let job_id = active_standard_job.get_job_id();
 
         let share_valid_block = SubmitSharesStandardOwned {
             channel_id: standard_channel_id,
             sequence_number: 0,
-            job_id: active_standard_job.get_job_id(),
+            job_id,
             nonce: 0,
             ntime: 1745596932,
             version: 536870912,
@@ -1733,9 +1741,23 @@ mod tests {
             Target::from_compact(bitcoin::CompactTarget::from_consensus(n_bits)).difficulty_float();
         let accounting = standard_channel.get_share_accounting();
         assert_eq!(accounting.get_share_work_sum(), network_difficulty);
+        assert_eq!(accounting.get_last_share_work(), network_difficulty);
         assert_eq!(
             accounting.get_last_batch_work_sum(),
             network_difficulty as u64
+        );
+        // `get_job_target` still reports the channel's job target (1), which is NOT what this
+        // block was credited at; `get_last_share_work` reports the exact credit applied
+        assert_eq!(
+            standard_channel.get_job_target(job_id),
+            Some(&tiny_max_target)
+        );
+        assert_ne!(
+            standard_channel
+                .get_job_target(job_id)
+                .unwrap()
+                .difficulty_float(),
+            accounting.get_last_share_work()
         );
     }
 
