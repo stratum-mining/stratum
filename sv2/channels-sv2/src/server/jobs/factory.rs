@@ -121,6 +121,9 @@ impl JobFactory {
     ///
     /// If pool and/or miner tags are not provided, delimiters are still kept
     /// (e.g. `Sv2///` when both are missing).
+    ///
+    /// Returns [`JobFactoryError::CoinbaseTxPrefixError`] if the formatted tag exceeds the
+    /// 75-byte `OP_PUSHBYTES_N` limit.
     pub fn op_pushbytes_pool_miner_tag(&self) -> Result<Vec<u8>, JobFactoryError> {
         let mut pool_miner_tag = vec![];
         pool_miner_tag.extend_from_slice(b"Sv2/");
@@ -206,7 +209,14 @@ impl JobFactory {
     /// parameter is ignored.
     ///
     /// It's up to the caller to ensure that the sum of `additional_coinbase_outputs` is equal to
-    /// available template revenue. Returns an error otherwise.
+    /// available template revenue. Returns [`JobFactoryError::InvalidCoinbaseOutputsSum`]
+    /// otherwise, [`JobFactoryError::CoinbaseOutputsSumOverflow`] if summing the outputs
+    /// overflows `Amount`, [`JobFactoryError::ScriptSigSizeTooLarge`] if the assembled coinbase
+    /// `scriptSig` exceeds [`MAX_SCRIPT_SIG_SIZE`],
+    /// [`JobFactoryError::DeserializeCoinbaseOutputsError`] if `template.coinbase_tx_outputs`
+    /// cannot be deserialized, [`JobFactoryError::CoinbaseTxPrefixError`] if the pool/miner tag
+    /// exceeds 75 bytes, or [`JobFactoryError::ChainTipRequired`] if `template.future_template`
+    /// is `false` and `chain_tip` is `None`.
     pub fn new_standard_job(
         &mut self,
         channel_id: u32,
@@ -294,7 +304,16 @@ impl JobFactory {
     /// The optional `ChainTip` defines whether the job will be future or not.
     ///
     /// It's up to the caller to ensure that the sum of `additional_coinbase_outputs` is equal to
-    /// available template revenue. Returns an error otherwise.
+    /// available template revenue. Returns [`JobFactoryError::InvalidCoinbaseOutputsSum`]
+    /// otherwise, [`JobFactoryError::CoinbaseOutputsSumOverflow`] if summing the outputs
+    /// overflows `Amount`, [`JobFactoryError::ScriptSigSizeTooLarge`] if the assembled coinbase
+    /// `scriptSig` exceeds [`MAX_SCRIPT_SIG_SIZE`],
+    /// [`JobFactoryError::DeserializeCoinbaseOutputsError`] if `template.coinbase_tx_outputs`
+    /// cannot be deserialized, [`JobFactoryError::FailedToStripBip141`] if stripping BIP141 data
+    /// fails, [`JobFactoryError::CoinbaseTxPrefixError`] or
+    /// [`JobFactoryError::CoinbaseTxSuffixError`] if the tag exceeds 75 bytes or the stripped
+    /// prefix/suffix cannot be encoded as a wire field, or [`JobFactoryError::ChainTipRequired`]
+    /// if `template.future_template` is `false` and `chain_tip` is `None`.
     pub fn new_extended_job(
         &mut self,
         channel_id: u32,
@@ -391,7 +410,13 @@ impl JobFactory {
     /// To be used by a Sv2 Job Declarator Client to create a `DeclareMiningJob` message.
     ///
     /// It's up to the caller to ensure that the sum of `additional_coinbase_outputs`
-    /// is equal to available template revenue. Returns an error otherwise.
+    /// is equal to available template revenue. Returns
+    /// [`JobFactoryError::InvalidCoinbaseOutputsSum`] otherwise,
+    /// [`JobFactoryError::CoinbaseOutputsSumOverflow`] if summing the outputs overflows `Amount`,
+    /// [`JobFactoryError::ScriptSigSizeTooLarge`] if the assembled coinbase `scriptSig` exceeds
+    /// [`MAX_SCRIPT_SIG_SIZE`], [`JobFactoryError::DeserializeCoinbaseOutputsError`] if
+    /// `template.coinbase_tx_outputs` cannot be deserialized, or
+    /// [`JobFactoryError::CoinbaseTxPrefixError`] if the pool/miner tag exceeds 75 bytes.
     pub fn new_coinbase_tx_prefix_and_suffix(
         &self,
         template: NewTemplateOwned,
@@ -424,7 +449,14 @@ impl JobFactory {
     /// available template revenue.
     ///
     /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if the template's `coinbase_prefix`, the
-    /// pool/miner tag and the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`].
+    /// pool/miner tag and the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`],
+    /// [`JobFactoryError::InvalidCoinbaseOutputsSum`] if the sum of `additional_coinbase_outputs`
+    /// does not match `template.coinbase_tx_value_remaining`,
+    /// [`JobFactoryError::DeserializeCoinbaseOutputsError`] if `template.coinbase_tx_outputs`
+    /// cannot be deserialized, [`JobFactoryError::CoinbaseTxPrefixError`] if the pool/miner tag
+    /// exceeds 75 bytes, or [`JobFactoryError::FailedToSerializeCoinbasePrefix`] /
+    /// [`JobFactoryError::FailedToSerializeCoinbaseOutputs`] if the assembled prefix or outputs
+    /// cannot be encoded into `SetCustomMiningJob`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_custom_job(
         &self,
@@ -500,8 +532,13 @@ impl JobFactory {
     /// it is bounded here rather than delegated to the caller.
     ///
     /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if the message's `coinbase_prefix` and
-    /// the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`]. Note that a custom job's
-    /// `coinbase_prefix` already embeds the pool/miner tag, so no tag is added on top of it.
+    /// the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`] (a custom job's
+    /// `coinbase_prefix` already embeds the pool/miner tag, so no tag is added on top of it),
+    /// [`JobFactoryError::DeserializeCoinbaseOutputsError`] if
+    /// `set_custom_mining_job.coinbase_tx_outputs` cannot be deserialized,
+    /// [`JobFactoryError::FailedToStripBip141`] if stripping BIP141 data fails, or
+    /// [`JobFactoryError::CoinbaseTxPrefixError`] / [`JobFactoryError::CoinbaseTxSuffixError`] if
+    /// the stripped prefix or suffix cannot be encoded as a wire field.
     ///
     /// To be used by Extended Channels on a Sv2 Pool Server.
     pub fn new_extended_job_from_custom_job(

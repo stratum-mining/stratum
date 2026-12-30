@@ -2,13 +2,7 @@
 
 #[derive(Debug)]
 pub enum ExtendedJobError {
-    FailedToDeserializeCoinbase,
     FailedToDeserializeCoinbaseOutputs,
-    CoinbaseInputCountMismatch,
-    FailedToSerializeCoinbaseOutputs,
-    FailedToSerializeCoinbasePrefix,
-    FutureJobNotAllowed,
-    InvalidNtimeStart,
 }
 
 #[derive(Debug)]
@@ -23,7 +17,6 @@ pub enum JobFactoryError {
     FailedToStripBip141,
     FailedToSerializeCoinbaseOutputs,
     FailedToSerializeCoinbasePrefix,
-    InvalidTemplate(String),
     DeserializeCoinbaseOutputsError,
     CoinbaseTxPrefixError,
     CoinbaseTxSuffixError,
