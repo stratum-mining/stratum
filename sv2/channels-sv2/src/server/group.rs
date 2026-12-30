@@ -91,7 +91,8 @@ impl GroupChannel {
     ///
     /// Returns [`GroupChannelError::ScriptSigSizeTooLarge`] if the tags, the delimiters, the
     /// extranonce and a worst-case coinbase prefix do not fit within the coinbase `scriptSig`
-    /// budget, see [`JobFactory::fits_script_sig_budget`].
+    /// budget, or if the tags cannot be written as the single push used for
+    /// `Sv2/<pool>/<miner>/`, see [`JobFactory::fits_script_sig_budget`].
     pub fn new_for_pool(
         group_channel_id: u32,
         full_extranonce_size: usize,
@@ -128,7 +129,8 @@ impl GroupChannel {
     ///
     /// Returns [`GroupChannelError::ScriptSigSizeTooLarge`] if the tags, the delimiters, the
     /// extranonce and a worst-case coinbase prefix do not fit within the coinbase `scriptSig`
-    /// budget, see [`JobFactory::fits_script_sig_budget`].
+    /// budget, or if the tags cannot be written as the single push used for
+    /// `Sv2/<pool>/<miner>/`, see [`JobFactory::fits_script_sig_budget`].
     pub fn new_for_job_declaration_client(
         group_channel_id: u32,
         full_extranonce_size: usize,
@@ -973,6 +975,106 @@ mod tests {
             group_channel.unwrap_err(),
             GroupChannelError::ScriptSigSizeTooLarge
         ));
+    }
+
+    // `Sv2/<pool>/<miner>/` is one OP_PUSHBYTES_N push of at most 75 bytes. The six delimiter
+    // bytes leave 69 for the tags. A 12-byte full extranonce leaves the scriptSig budget room
+    // for 72 tag bytes, so this is the case where the two limits disagree.
+    const MAX_ENCODABLE_TAG_BYTES: usize = 69;
+    const SHORT_FULL_EXTRANONCE_SIZE: usize = 12;
+
+    fn future_template_and_outputs() -> (NewTemplate, Vec<TxOut>) {
+        let template = NewTemplate {
+            template_id: 1,
+            future_template: true,
+            version: 536870912,
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![82, 0].try_into().unwrap(),
+            coinbase_tx_input_sequence: 4294967295,
+            coinbase_tx_value_remaining: SATS_AVAILABLE_IN_TEMPLATE,
+            coinbase_tx_outputs_count: 1,
+            coinbase_tx_outputs: vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63, 113, 209,
+                222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137, 121, 153, 98, 180,
+                139, 235, 216, 54, 151, 78, 140, 249,
+            ]
+            .try_into()
+            .unwrap(),
+            coinbase_tx_locktime: 0,
+            merkle_path: vec![].try_into().unwrap(),
+        };
+        let pubkey_hash = [
+            235, 225, 183, 220, 194, 147, 204, 170, 14, 231, 67, 168, 111, 137, 223, 130, 88, 194,
+            8, 252,
+        ];
+        let mut script_bytes = vec![0];
+        script_bytes.push(20);
+        script_bytes.extend_from_slice(&pubkey_hash);
+        let outputs = vec![TxOut {
+            value: Amount::from_sat(SATS_AVAILABLE_IN_TEMPLATE),
+            script_pubkey: ScriptBuf::from(script_bytes),
+        }];
+        (template, outputs)
+    }
+
+    #[test]
+    fn test_new_rejects_unencodable_pool_and_miner_tags() {
+        assert!(matches!(
+            GroupChannel::new(
+                1,
+                SHORT_FULL_EXTRANONCE_SIZE,
+                true,
+                Some("x".repeat(MAX_ENCODABLE_TAG_BYTES + 1)),
+                None
+            )
+            .unwrap_err(),
+            GroupChannelError::ScriptSigSizeTooLarge
+        ));
+        assert!(matches!(
+            GroupChannel::new(
+                1,
+                SHORT_FULL_EXTRANONCE_SIZE,
+                true,
+                None,
+                Some("x".repeat(MAX_ENCODABLE_TAG_BYTES + 1))
+            )
+            .unwrap_err(),
+            GroupChannelError::ScriptSigSizeTooLarge
+        ));
+        assert!(matches!(
+            GroupChannel::new(
+                1,
+                SHORT_FULL_EXTRANONCE_SIZE,
+                true,
+                Some("x".repeat(35)),
+                Some("y".repeat(35))
+            )
+            .unwrap_err(),
+            GroupChannelError::ScriptSigSizeTooLarge
+        ));
+
+        let (template, outputs) = future_template_and_outputs();
+        let mut group_channel = GroupChannel::new(
+            1,
+            SHORT_FULL_EXTRANONCE_SIZE,
+            true,
+            Some("x".repeat(MAX_ENCODABLE_TAG_BYTES)),
+            None,
+        )
+        .unwrap();
+        group_channel
+            .on_new_template(template.clone(), outputs.clone())
+            .unwrap();
+
+        let mut group_channel = GroupChannel::new(
+            1,
+            SHORT_FULL_EXTRANONCE_SIZE,
+            true,
+            Some("x".repeat(34)),
+            Some("y".repeat(35)),
+        )
+        .unwrap();
+        group_channel.on_new_template(template, outputs).unwrap();
     }
 
     #[test]

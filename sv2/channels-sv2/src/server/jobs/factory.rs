@@ -78,6 +78,12 @@ impl JobIdFactory {
     }
 }
 
+/// Largest payload that a single `OP_PUSHBYTES_N` opcode can push.
+///
+/// Bitcoin scripts encode a direct push of N bytes with a one byte opcode only for N in 1
+/// through 75.
+const MAX_OP_PUSHBYTES_N: usize = 75;
+
 /// A Factory for creating Extended or Standard Jobs.
 ///
 /// Ensures unique job ids within any window of 2³² allocations: IDs are sequential and
@@ -135,9 +141,10 @@ impl JobFactory {
 
         // Create the proper OP_PUSHBYTES opcode based on data length
         let op_pushbytes = match pool_miner_tag.len() {
-            // OP_PUSHBYTES_N is a valid single-byte push opcode only for N in 1..=75.
-            // The scriptSig budget is enforced separately, see `MAX_SCRIPT_SIG_SIZE`.
-            len @ 1..=75 => len as u8,
+            // OP_PUSHBYTES_N is a valid single-byte push opcode only for N in
+            // 1..=MAX_OP_PUSHBYTES_N. The scriptSig budget is enforced separately, see
+            // `MAX_SCRIPT_SIG_SIZE`.
+            len @ 1..=MAX_OP_PUSHBYTES_N => len as u8,
             _ => return Err(JobFactoryError::CoinbaseTxPrefixError),
         };
 
@@ -185,12 +192,20 @@ impl JobFactory {
     /// worst-case [`NewTemplateOwned::coinbase_prefix`] allowed by the spec
     /// ([`MAX_COINBASE_PREFIX_SIZE`]).
     ///
+    /// Also returns `false` when `Sv2/<pool>/<miner>/` cannot be written as the single
+    /// `OP_PUSHBYTES_N` push used by [`JobFactory::op_pushbytes_pool_miner_tag`]. That push
+    /// carries at most 75 bytes, so the two tags together cannot exceed 69 bytes.
+    ///
     /// Meant for callers that do not have a template at hand, such as channel constructors and
     /// extranonce setters. Since it assumes the largest in-spec prefix, a `true` here guarantees
-    /// that no in-spec template can overflow the budget; the exact size is still re-checked
-    /// against each actual template in `JobFactory::coinbase`.
+    /// that no in-spec template can overflow the budget, and that the tags can be encoded; the
+    /// exact size is still re-checked against each actual template in `JobFactory::coinbase`.
     pub fn fits_script_sig_budget(&self, full_extranonce_size: usize) -> bool {
-        self.script_sig_size(MAX_COINBASE_PREFIX_SIZE, full_extranonce_size) <= MAX_SCRIPT_SIG_SIZE
+        // `pool_miner_tag_size` includes the opcode byte; the push payload is the rest.
+        let pool_miner_tag_len = self.pool_miner_tag_size().saturating_sub(1);
+        matches!(pool_miner_tag_len, 1..=MAX_OP_PUSHBYTES_N)
+            && self.script_sig_size(MAX_COINBASE_PREFIX_SIZE, full_extranonce_size)
+                <= MAX_SCRIPT_SIG_SIZE
     }
 
     /// Creates a new job from a template.

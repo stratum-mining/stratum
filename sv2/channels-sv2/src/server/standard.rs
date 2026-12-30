@@ -125,7 +125,8 @@ impl StandardChannel {
     ///
     /// Returns [`StandardChannelError::ScriptSigSizeTooLarge`] if the tags, the delimiters, the
     /// extranonce prefix and a worst-case coinbase prefix do not fit within the coinbase
-    /// `scriptSig` budget, see [`JobFactory::fits_script_sig_budget`].
+    /// `scriptSig` budget, or if the tags cannot be written as the single push used for
+    /// `Sv2/<pool>/<miner>/`, see [`JobFactory::fits_script_sig_budget`].
     ///
     /// `max_past_jobs` caps the past jobs retained under the current chain tip. `None` and
     /// `Some(0)` both select the crate default.
@@ -169,7 +170,8 @@ impl StandardChannel {
     ///
     /// Returns [`StandardChannelError::ScriptSigSizeTooLarge`] if the tags, the delimiters, the
     /// extranonce prefix and a worst-case coinbase prefix do not fit within the coinbase
-    /// `scriptSig` budget, see [`JobFactory::fits_script_sig_budget`].
+    /// `scriptSig` budget, or if the tags cannot be written as the single push used for
+    /// `Sv2/<pool>/<miner>/`, see [`JobFactory::fits_script_sig_budget`].
     ///
     /// `max_past_jobs` caps the past jobs retained under the current chain tip. `None` and
     /// `Some(0)` both select the crate default.
@@ -2608,6 +2610,94 @@ mod tests {
             channel.unwrap_err(),
             StandardChannelError::ScriptSigSizeTooLarge
         ));
+    }
+
+    // `Sv2/<pool>/<miner>/` is one OP_PUSHBYTES_N push of at most 75 bytes. The six delimiter
+    // bytes leave 69 for the tags. A 12-byte extranonce prefix leaves the scriptSig budget room
+    // for 72 tag bytes, so this is the case where the two limits disagree.
+    const MAX_ENCODABLE_TAG_BYTES: usize = 69;
+    const SHORT_EXTRANONCE_PREFIX_LEN: usize = 12;
+
+    fn new_standard_channel_with_tags(
+        pool_tag: Option<String>,
+        miner_tag: Option<String>,
+    ) -> Result<StandardChannel, StandardChannelError> {
+        StandardChannel::new(
+            1,
+            "user_identity".to_string(),
+            ExtranoncePrefix::from_wire(vec![0xab; SHORT_EXTRANONCE_PREFIX_LEN]).unwrap(),
+            Target::from_le_bytes([0xff; 32]),
+            1.0,
+            100,
+            1.0,
+            pool_tag,
+            miner_tag,
+            None,
+        )
+    }
+
+    fn future_template_and_outputs() -> (NewTemplate, Vec<TxOut>) {
+        let template = NewTemplate {
+            template_id: 1,
+            future_template: true,
+            version: 536870912,
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![2, 159, 0, 0].try_into().unwrap(),
+            coinbase_tx_input_sequence: 4294967294,
+            coinbase_tx_value_remaining: SATS_AVAILABLE_IN_TEMPLATE,
+            coinbase_tx_outputs_count: 1,
+            coinbase_tx_outputs: vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63, 113, 209,
+                222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137, 121, 153, 98, 180,
+                139, 235, 216, 54, 151, 78, 140, 249,
+            ]
+            .try_into()
+            .unwrap(),
+            coinbase_tx_locktime: 158,
+            merkle_path: vec![].try_into().unwrap(),
+        };
+        let pubkey_hash = [
+            235, 225, 183, 220, 194, 147, 204, 170, 14, 231, 67, 168, 111, 137, 223, 130, 88, 194,
+            8, 252,
+        ];
+        let mut script_bytes = vec![0];
+        script_bytes.push(20);
+        script_bytes.extend_from_slice(&pubkey_hash);
+        let outputs = vec![TxOut {
+            value: Amount::from_sat(SATS_AVAILABLE_IN_TEMPLATE),
+            script_pubkey: ScriptBuf::from(script_bytes),
+        }];
+        (template, outputs)
+    }
+
+    #[test]
+    fn test_new_rejects_unencodable_pool_and_miner_tags() {
+        assert!(matches!(
+            new_standard_channel_with_tags(Some("x".repeat(MAX_ENCODABLE_TAG_BYTES + 1)), None)
+                .unwrap_err(),
+            StandardChannelError::ScriptSigSizeTooLarge
+        ));
+        assert!(matches!(
+            new_standard_channel_with_tags(None, Some("x".repeat(MAX_ENCODABLE_TAG_BYTES + 1)))
+                .unwrap_err(),
+            StandardChannelError::ScriptSigSizeTooLarge
+        ));
+        assert!(matches!(
+            new_standard_channel_with_tags(Some("x".repeat(35)), Some("y".repeat(35))).unwrap_err(),
+            StandardChannelError::ScriptSigSizeTooLarge
+        ));
+
+        let (template, outputs) = future_template_and_outputs();
+        let mut channel =
+            new_standard_channel_with_tags(Some("x".repeat(MAX_ENCODABLE_TAG_BYTES)), None)
+                .unwrap();
+        channel
+            .on_new_template(template.clone(), outputs.clone())
+            .unwrap();
+
+        let mut channel =
+            new_standard_channel_with_tags(Some("x".repeat(34)), Some("y".repeat(35))).unwrap();
+        channel.on_new_template(template, outputs).unwrap();
     }
 
     // a 60 char pool tag makes the budget bind below MAX_EXTRANONCE_LEN, so the setter's scriptSig
