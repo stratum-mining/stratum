@@ -169,3 +169,26 @@ fn ephemeral_keys_on_the_wire_are_not_the_fixed_encoding_of_their_point() {
     // The initiator derives the session from the encoding it sent.
     initiator.step_2_with_now(second_message, 100).unwrap();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ephemeral_keys_on_the_wire_have_either_parity() {
+    let key_pair = Responder::generate_key_with_rng(&mut rand::thread_rng());
+    // The last bit of an ElligatorSwift encoding is the parity of the Y coordinate of the point
+    // it encodes. Indexed by role, then by the value of that bit.
+    let mut seen = [[false; 2]; 2];
+
+    for _ in 0..64 {
+        let mut initiator =
+            Initiator::new_with_rng(key_pair.public_key().into(), &mut rand::thread_rng());
+        let responder = Responder::new_with_now_rng(key_pair, 60, 100, &mut rand::thread_rng());
+        let first_message = initiator.step_0().unwrap();
+        let (second_message, _) = responder.step_1(first_message).unwrap();
+        seen[0][usize::from(first_message[63] & 1)] = true;
+        seen[1][usize::from(second_message[63] & 1)] = true;
+        // The session is derived whichever parity the two keys have.
+        initiator.step_2_with_now(second_message, 100).unwrap();
+    }
+
+    assert_eq!(seen, [[true; 2]; 2]);
+}
