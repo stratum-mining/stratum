@@ -41,7 +41,6 @@ unsafe impl Send for Slice {}
 ///
 /// A slice from a [`crate::BufferPool`] holds a slot of that pool until it is dropped, so it is
 /// meant to be decoded and dropped. Cloning it copies the bytes into memory the clone owns.
-#[derive(Debug)]
 pub struct Slice {
     // Where the bytes live: a region of a buffer pool, or memory the slice owns.
     repr: Repr,
@@ -63,7 +62,6 @@ pub struct Slice {
     time: SystemTime,
 }
 
-#[derive(Debug)]
 enum Repr {
     // A region of a buffer pool's memory, whose slot stays claimed until the slice is dropped.
     //
@@ -122,6 +120,29 @@ impl Slice {
     /// Returns `true` if the slice is empty, i.e., it has no data. Otherwise, returns `false`.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl core::fmt::Debug for Slice {
+    /// Formats a bounded summary of the [`Slice`] without exposing its byte contents.
+    ///
+    /// Both heap-backed and pool-backed slices format only their length and a fixed redaction
+    /// marker (plus `mode` and `time` when the `debug` feature is enabled), keeping `Debug`
+    /// output constant-size and safe for logging.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut debug_struct = f.debug_struct("Slice");
+        debug_struct
+            .field("len", &self.len())
+            .field("data", &"<redacted>");
+
+        #[cfg(feature = "debug")]
+        {
+            debug_struct
+                .field("mode", &self.mode)
+                .field("time", &self.time);
+        }
+
+        debug_struct.finish()
     }
 }
 
@@ -383,5 +404,105 @@ impl SharedState {
 
         #[cfg(feature = "debug")]
         println!("RELEASE:: {} {:b} {:b}", mode, pre, pre & !mask);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+    use core::fmt::Write as _;
+
+    const MAX_DEBUG_BYTES: usize = 512;
+
+    struct CountingSink {
+        bytes: usize,
+    }
+
+    impl core::fmt::Write for CountingSink {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.bytes += s.len();
+            Ok(())
+        }
+    }
+
+    fn make_pooled_slice(data: &[u8]) -> Slice {
+        use crate::{buffer_pool::BufferPool, Buffer};
+        let mut pool = BufferPool::new_fail_system_memory(data.len().max(1));
+        let writable = pool.reserve(data.len());
+        writable.copy_from_slice(data);
+        pool.commit(data.len());
+        pool.get_data_owned()
+    }
+
+    fn rendered_len(slice: &Slice, alternate: bool) -> usize {
+        let mut sink = CountingSink { bytes: 0 };
+        if alternate {
+            core::fmt::write(&mut sink, format_args!("{:#?}", slice)).unwrap();
+        } else {
+            core::fmt::write(&mut sink, format_args!("{:?}", slice)).unwrap();
+        }
+        sink.bytes
+    }
+
+    #[test]
+    fn debug_empty_slice() {
+        let heap = Slice::from(Vec::new());
+        let pooled = make_pooled_slice(&[]);
+
+        for slice in [&heap, &pooled] {
+            for out in [format!("{:?}", slice), format!("{:#?}", slice)] {
+                assert!(out.contains("len: 0"));
+                assert!(out.contains("data: \"<redacted>\""));
+                assert!(out.len() <= MAX_DEBUG_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_small_heap_and_pooled_match_and_redact_payload() {
+        let data = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x42, 0x99];
+        let heap = Slice::from(data.to_vec());
+        let pooled = make_pooled_slice(&data);
+
+        for slice in [&heap, &pooled] {
+            for out in [format!("{:?}", slice), format!("{:#?}", slice)] {
+                assert!(out.contains("len: 6"));
+                assert!(out.contains("data: \"<redacted>\""));
+                for byte in data {
+                    assert!(!out.contains(&format!("{byte}")));
+                }
+                #[cfg(feature = "debug")]
+                {
+                    assert!(out.contains("mode:"));
+                    assert!(out.contains("time:"));
+                }
+                assert!(out.len() <= MAX_DEBUG_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_large_heap_and_pooled_bounded() {
+        // 1 MiB deterministic payload; redacted formatting is O(1) in slice length.
+        let size = 1024 * 1024;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let heap = Slice::from(data.clone());
+        let pooled = make_pooled_slice(&data);
+
+        for slice in [&heap, &pooled] {
+            assert!(rendered_len(slice, false) <= MAX_DEBUG_BYTES);
+            assert!(rendered_len(slice, true) <= MAX_DEBUG_BYTES);
+            for out in [format!("{:?}", slice), format!("{:#?}", slice)] {
+                assert!(out.contains("len: 1048576"));
+                assert!(out.contains("data: \"<redacted>\""));
+                #[cfg(feature = "debug")]
+                {
+                    assert!(out.contains("mode:"));
+                    assert!(out.contains("time:"));
+                }
+                assert!(out.len() <= MAX_DEBUG_BYTES);
+            }
+        }
     }
 }
