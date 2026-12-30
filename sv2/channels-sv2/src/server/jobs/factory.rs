@@ -50,6 +50,9 @@ use template_distribution_sv2::NewTemplateOwned;
 /// length prefix. The BIP34 script push opcode is already part of these 8 bytes.
 pub const MAX_COINBASE_PREFIX_SIZE: usize = 8;
 
+// SubmitSolution.coinbase_tx is a B064K, so a larger coinbase could never be submitted
+const MAX_COINBASE_TX_SIZE: usize = u16::MAX as usize;
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct JobIdFactory {
     state: u32,
@@ -207,6 +210,11 @@ impl JobFactory {
     ///
     /// It's up to the caller to ensure that the sum of `additional_coinbase_outputs` is equal to
     /// available template revenue. Returns an error otherwise.
+    ///
+    /// Returns [`JobFactoryError::InvalidTemplate`] if the full coinbase transaction, BIP141
+    /// fields and extranonce included, is larger than the 65535 bytes `SubmitSolution.coinbase_tx`
+    /// holds. A job ID is only assigned once the job is built, so an error leaves the factory
+    /// unchanged.
     pub fn new_standard_job(
         &mut self,
         channel_id: u32,
@@ -222,8 +230,6 @@ impl JobFactory {
         if coinbase_outputs_sum != template.coinbase_tx_value_remaining {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
-
-        let job_id = self.job_id_factory.next();
 
         let version = template.version;
 
@@ -247,28 +253,22 @@ impl JobFactory {
         .expect("merkle root must be valid")
         .into();
 
-        let job_message = match template.future_template {
-            true => NewMiningJobOwned {
-                channel_id,
-                job_id,
-                ntime_start: Sv2OptionOwned::new(None),
-                version,
-                merkle_root,
+        let ntime_start = match template.future_template {
+            true => None,
+            false => match chain_tip {
+                Some(chain_tip) => Some(chain_tip.ntime_start()),
+                None => return Err(JobFactoryError::ChainTipRequired),
             },
-            false => {
-                let ntime_start = match chain_tip {
-                    Some(chain_tip) => Some(chain_tip.ntime_start()),
-                    None => return Err(JobFactoryError::ChainTipRequired),
-                };
+        };
 
-                NewMiningJobOwned {
-                    channel_id,
-                    job_id,
-                    ntime_start: Sv2OptionOwned::new(ntime_start),
-                    version,
-                    merkle_root,
-                }
-            }
+        let job_id = self.job_id_factory.next();
+
+        let job_message = NewMiningJobOwned {
+            channel_id,
+            job_id,
+            ntime_start: Sv2OptionOwned::new(ntime_start),
+            version,
+            merkle_root,
         };
 
         let job = StandardJob::from_template(
@@ -295,6 +295,11 @@ impl JobFactory {
     ///
     /// It's up to the caller to ensure that the sum of `additional_coinbase_outputs` is equal to
     /// available template revenue. Returns an error otherwise.
+    ///
+    /// Returns [`JobFactoryError::InvalidTemplate`] if the full coinbase transaction, BIP141
+    /// fields and extranonce included, is larger than the 65535 bytes `SubmitSolution.coinbase_tx`
+    /// holds. A job ID is only assigned once the job is built, so an error leaves the factory
+    /// unchanged.
     pub fn new_extended_job(
         &mut self,
         channel_id: u32,
@@ -311,8 +316,6 @@ impl JobFactory {
         if coinbase_outputs_sum != template.coinbase_tx_value_remaining {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
-
-        let job_id = self.job_id_factory.next();
 
         let version = template.version;
 
@@ -336,41 +339,31 @@ impl JobFactory {
 
         let merkle_path = template.merkle_path.clone();
 
-        let job_message = match template.future_template {
-            true => NewExtendedMiningJobOwned {
-                channel_id,
-                job_id,
-                ntime_start: Sv2OptionOwned::new(None),
-                version,
-                version_rolling_allowed: self.version_rolling_allowed,
-                merkle_path,
-                coinbase_tx_prefix: coinbase_tx_prefix_stripped_bip141
-                    .try_into()
-                    .map_err(|_| JobFactoryError::CoinbaseTxPrefixError)?,
-                coinbase_tx_suffix: coinbase_tx_suffix_stripped_bip141
-                    .try_into()
-                    .map_err(|_| JobFactoryError::CoinbaseTxSuffixError)?,
+        let ntime_start = match template.future_template {
+            true => None,
+            false => match chain_tip {
+                Some(chain_tip) => Some(chain_tip.ntime_start()),
+                None => return Err(JobFactoryError::ChainTipRequired),
             },
-            false => {
-                let ntime_start = match chain_tip {
-                    Some(chain_tip) => Some(chain_tip.ntime_start()),
-                    None => return Err(JobFactoryError::ChainTipRequired),
-                };
-                NewExtendedMiningJobOwned {
-                    channel_id,
-                    job_id,
-                    ntime_start: Sv2OptionOwned::new(ntime_start),
-                    version,
-                    version_rolling_allowed: self.version_rolling_allowed,
-                    merkle_path,
-                    coinbase_tx_prefix: coinbase_tx_prefix_stripped_bip141
-                        .try_into()
-                        .map_err(|_| JobFactoryError::CoinbaseTxPrefixError)?,
-                    coinbase_tx_suffix: coinbase_tx_suffix_stripped_bip141
-                        .try_into()
-                        .map_err(|_| JobFactoryError::CoinbaseTxSuffixError)?,
-                }
-            }
+        };
+        let coinbase_tx_prefix_stripped_bip141 = coinbase_tx_prefix_stripped_bip141
+            .try_into()
+            .map_err(|_| JobFactoryError::CoinbaseTxPrefixError)?;
+        let coinbase_tx_suffix_stripped_bip141 = coinbase_tx_suffix_stripped_bip141
+            .try_into()
+            .map_err(|_| JobFactoryError::CoinbaseTxSuffixError)?;
+
+        let job_id = self.job_id_factory.next();
+
+        let job_message = NewExtendedMiningJobOwned {
+            channel_id,
+            job_id,
+            ntime_start: Sv2OptionOwned::new(ntime_start),
+            version,
+            version_rolling_allowed: self.version_rolling_allowed,
+            merkle_path,
+            coinbase_tx_prefix: coinbase_tx_prefix_stripped_bip141,
+            coinbase_tx_suffix: coinbase_tx_suffix_stripped_bip141,
         };
 
         let job = ExtendedJob::from_template(
@@ -392,6 +385,10 @@ impl JobFactory {
     ///
     /// It's up to the caller to ensure that the sum of `additional_coinbase_outputs`
     /// is equal to available template revenue. Returns an error otherwise.
+    ///
+    /// Returns [`JobFactoryError::InvalidTemplate`] if the full coinbase transaction, BIP141
+    /// fields and extranonce included, is larger than the 65535 bytes `SubmitSolution.coinbase_tx`
+    /// holds.
     pub fn new_coinbase_tx_prefix_and_suffix(
         &self,
         template: NewTemplateOwned,
@@ -425,6 +422,10 @@ impl JobFactory {
     ///
     /// Returns [`JobFactoryError::ScriptSigSizeTooLarge`] if the template's `coinbase_prefix`, the
     /// pool/miner tag and the full extranonce do not fit within [`MAX_SCRIPT_SIG_SIZE`].
+    ///
+    /// Returns [`JobFactoryError::InvalidTemplate`] if the full coinbase transaction, BIP141
+    /// fields and extranonce included, is larger than the 65535 bytes `SubmitSolution.coinbase_tx`
+    /// holds.
     #[allow(clippy::too_many_arguments)]
     pub fn new_custom_job(
         &self,
@@ -436,14 +437,12 @@ impl JobFactory {
         additional_coinbase_outputs: Vec<TxOut>,
         full_extranonce_size: usize,
     ) -> Result<SetCustomMiningJobOwned, JobFactoryError> {
-        // the `coinbase_prefix` assembled below carries this factory's pool/miner tag, so the
-        // regular scriptSig layout applies. catching it here means the Job Declarator Client fails
-        // locally instead of having the pool reject the `SetCustomMiningJob` it just sent
-        if self.script_sig_size(template.coinbase_prefix.len(), full_extranonce_size)
-            > MAX_SCRIPT_SIG_SIZE
-        {
-            return Err(JobFactoryError::ScriptSigSizeTooLarge);
-        }
+        // validating the whole coinbase lets the Job Declarator Client fail locally
+        let coinbase = self.coinbase(
+            template.clone(),
+            additional_coinbase_outputs.clone(),
+            full_extranonce_size,
+        )?;
 
         let coinbase_outputs_sum = additional_coinbase_outputs
             .iter()
@@ -453,22 +452,10 @@ impl JobFactory {
             return Err(JobFactoryError::InvalidCoinbaseOutputsSum);
         }
 
-        let template_outputs = deserialize_template_outputs(
-            template.coinbase_tx_outputs.to_owned_bytes(),
-            template.coinbase_tx_outputs_count,
-        )
-        .map_err(|_| JobFactoryError::DeserializeCoinbaseOutputsError)?;
+        let serialized_outputs = serialize(&coinbase.output);
 
-        let mut coinbase_tx_outputs = vec![];
-        coinbase_tx_outputs.extend_from_slice(additional_coinbase_outputs.as_slice());
-        coinbase_tx_outputs.extend_from_slice(template_outputs.as_slice());
-
-        let serialized_outputs = serialize(&coinbase_tx_outputs);
-
-        let mut coinbase_prefix = vec![];
-        coinbase_prefix.extend_from_slice(template.coinbase_prefix.as_bytes());
-        coinbase_prefix.extend_from_slice(&self.op_pushbytes_pool_miner_tag()?);
-        coinbase_prefix.push(full_extranonce_size as u8); // OP_PUSHBYTES_X (for the full extranonce)
+        let script_sig = coinbase.input[0].script_sig.as_bytes();
+        let coinbase_prefix = script_sig[..script_sig.len() - full_extranonce_size].to_vec();
 
         let set_custom_mining_job = SetCustomMiningJobOwned {
             channel_id,
@@ -772,12 +759,21 @@ impl JobFactory {
             witness: coinbase_witness(&outputs),
         };
 
-        Ok(Transaction {
+        let coinbase = Transaction {
             version: Version::non_standard(template.coinbase_tx_version as i32),
             lock_time: LockTime::from_consensus(template.coinbase_tx_locktime),
             input: vec![tx_in],
             output: outputs,
-        })
+        };
+
+        let coinbase_size = coinbase.total_size();
+        if coinbase_size > MAX_COINBASE_TX_SIZE {
+            return Err(JobFactoryError::InvalidTemplate(format!(
+                "coinbase transaction is {coinbase_size} bytes, exceeding the {MAX_COINBASE_TX_SIZE} byte SubmitSolution limit"
+            )));
+        }
+
+        Ok(coinbase)
     }
 
     fn coinbase_tx_prefix(
@@ -850,7 +846,7 @@ impl JobFactory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bitcoin::{consensus::deserialize, ScriptBuf};
     use mining_sv2::NewExtendedMiningJobOwned as NewExtendedMiningJob;
@@ -1383,5 +1379,78 @@ mod tests {
             .unwrap();
         assert_eq!(extended_job.get_job_id(), 2);
         assert!(extended_job.is_future());
+    }
+
+    // a factory without tags and a 32 byte extranonce build a coinbase of exactly `size` bytes
+    pub(crate) fn template_with_coinbase_size(size: usize) -> (NewTemplate, Vec<TxOut>) {
+        let template = NewTemplate {
+            future_template: false,
+            ..template_with_coinbase_prefix(vec![82, 0])
+        };
+        let outputs = |script_len: usize| {
+            vec![TxOut {
+                value: Amount::from_sat(template.coinbase_tx_value_remaining),
+                script_pubkey: ScriptBuf::from(vec![0x51; script_len]),
+            }]
+        };
+        // 253 bytes and up share the same CompactSize width as the final script
+        let probe = JobFactory::new(true, None, None)
+            .coinbase(template.clone(), outputs(253), 32)
+            .unwrap();
+        let outputs = outputs(size - probe.total_size() + 253);
+        (template, outputs)
+    }
+
+    #[test]
+    fn test_new_coinbase_tx_prefix_and_suffix_bounds_coinbase_size() {
+        let job_factory = JobFactory::new(true, None, None);
+
+        let (template, outputs) = template_with_coinbase_size(65535);
+        let coinbase = job_factory
+            .coinbase(template.clone(), outputs.clone(), 32)
+            .unwrap();
+        assert!(!coinbase.input[0].witness.is_empty());
+        assert_eq!(coinbase.total_size(), serialize(&coinbase).len());
+
+        let (prefix, suffix) = job_factory
+            .new_coinbase_tx_prefix_and_suffix(template, outputs, 32)
+            .unwrap();
+        let assembled = [prefix, vec![0; 32], suffix].concat();
+        assert_eq!(assembled.len(), 65535);
+        assert!(binary_sv2::B064K::try_from(assembled.as_slice()).is_ok());
+
+        let (template, outputs) = template_with_coinbase_size(65536);
+        assert!(matches!(
+            job_factory.new_coinbase_tx_prefix_and_suffix(template, outputs, 32),
+            Err(JobFactoryError::InvalidTemplate(_))
+        ));
+    }
+
+    #[test]
+    fn test_new_custom_job_bounds_coinbase_size() {
+        let job_factory = JobFactory::new(true, None, None);
+        let new_custom_job = |size: usize| {
+            let (template, outputs) = template_with_coinbase_size(size);
+            job_factory.new_custom_job(
+                1,
+                1,
+                vec![0].try_into().unwrap(),
+                ChainTip::new([0u8; 32].into(), 0x207fffff, 1746839905),
+                template,
+                outputs,
+                32,
+            )
+        };
+
+        let coinbase = job_factory
+            .custom_coinbase(new_custom_job(65535).unwrap(), 32)
+            .unwrap();
+        assert!(!coinbase.input[0].witness.is_empty());
+        assert_eq!(serialize(&coinbase).len(), 65535);
+
+        assert!(matches!(
+            new_custom_job(65536),
+            Err(JobFactoryError::InvalidTemplate(_))
+        ));
     }
 }

@@ -634,6 +634,11 @@ impl StandardChannel {
     /// its budget. The constructor can only check against the spec's worst-case prefix (see
     /// [`JobFactory::fits_script_sig_budget`]), so this is where an out-of-spec Template Provider
     /// is caught.
+    ///
+    /// Returns [`StandardChannelError::JobFactoryError`] wrapping
+    /// [`JobFactoryError::InvalidTemplate`](crate::server::jobs::error::JobFactoryError::InvalidTemplate)
+    /// if the full coinbase transaction is larger than the 65535 bytes
+    /// `SubmitSolution.coinbase_tx` holds. The channel is left unchanged.
     pub fn on_new_template(
         &mut self,
         template: NewTemplateOwned,
@@ -1398,6 +1403,97 @@ mod tests {
             active_standard_job_from_channel.get_job_message(),
             &expected_active_standard_job
         );
+    }
+
+    #[test]
+    fn test_on_new_template_bounds_coinbase_size() {
+        use crate::server::jobs::factory::tests::template_with_coinbase_size;
+        use binary_sv2::B064K;
+
+        let mut channel = StandardChannel::new(
+            1,
+            "user_identity".to_string(),
+            ExtranoncePrefix::from_wire(vec![0; 32]).unwrap(),
+            Target::from_le_bytes([0xff; 32]),
+            1.0,
+            100,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        channel.set_chain_tip(ChainTip::new([0u8; 32].into(), 0x207fffff, 1745596910));
+
+        let (template, outputs) = template_with_coinbase_size(65535);
+        channel
+            .on_new_template(template.clone(), outputs.clone())
+            .unwrap();
+        let active_job = channel.get_active_job().unwrap().clone();
+        let assembled = [
+            active_job.get_coinbase_tx_prefix(),
+            active_job.get_extranonce_prefix(),
+            active_job.get_coinbase_tx_suffix(),
+        ]
+        .concat();
+        assert_eq!(assembled.len(), 65535);
+        assert!(B064K::try_from(assembled.as_slice()).is_ok());
+
+        let share = SubmitSharesStandardOwned {
+            channel_id: 1,
+            sequence_number: 0,
+            job_id: active_job.get_job_id(),
+            nonce: 2,
+            ntime: 1745596910,
+            version: template.version,
+        };
+        let Ok(ShareValidationResult::BlockFound(_, Some(template_id), coinbase)) =
+            channel.validate_share(share)
+        else {
+            panic!("expected BlockFound");
+        };
+        assert_eq!(template_id, template.template_id);
+        assert_eq!(coinbase.len(), 65535);
+        assert!(B064K::try_from(coinbase.as_slice()).is_ok());
+
+        let future_template = NewTemplate {
+            template_id: 2,
+            future_template: true,
+            ..template
+        };
+        channel
+            .on_new_template(future_template.clone(), outputs.clone())
+            .unwrap();
+        let future_job = channel.get_future_job(2).unwrap().clone();
+
+        let (oversized_template, oversized_outputs) = template_with_coinbase_size(65536);
+        for future in [false, true] {
+            let oversized = NewTemplate {
+                template_id: 3,
+                future_template: future,
+                ..oversized_template.clone()
+            };
+            assert!(matches!(
+                channel.on_new_template(oversized, oversized_outputs.clone()),
+                Err(StandardChannelError::JobFactoryError(
+                    JobFactoryError::InvalidTemplate(_)
+                ))
+            ));
+        }
+        assert_eq!(
+            channel.get_active_job().unwrap().get_job_message(),
+            active_job.get_job_message()
+        );
+        assert_eq!(
+            channel.get_future_job(2).unwrap().get_job_message(),
+            future_job.get_job_message()
+        );
+        assert_eq!(channel.get_future_job_id_from_template_id(2), Some(2));
+        assert_eq!(channel.get_future_job_id_from_template_id(3), None);
+        assert!(channel.get_future_job(3).is_none());
+
+        channel.on_new_template(future_template, outputs).unwrap();
+        assert_eq!(channel.get_future_job_id_from_template_id(2), Some(3));
     }
 
     #[test]
