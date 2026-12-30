@@ -423,6 +423,12 @@ impl RetiredExtranoncePrefixes {
         });
     }
 
+    /// Iterates over the retired prefixes.
+    #[cfg(not(feature = "no_std"))]
+    pub(crate) fn iter(&self) -> core::slice::Iter<'_, ExtranoncePrefix> {
+        self.0.iter()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.len()

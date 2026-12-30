@@ -24,7 +24,10 @@
 use crate::{
     merkle_root::merkle_root_from_path,
     outputs::deserialize_template_outputs,
-    server::jobs::{error::StandardJobError, extended::ExtendedJob, Job, JobOrigin},
+    server::{
+        jobs::{error::StandardJobError, extended::ExtendedJob, Job, JobOrigin},
+        DebugTxOut, FirstItems, HexPrefix, MAX_DEBUG_ITEMS,
+    },
 };
 use binary_sv2::{Sv2OptionOwned, U256Owned};
 use bitcoin::transaction::TxOut;
@@ -44,7 +47,10 @@ use template_distribution_sv2::NewTemplateOwned;
 /// witness) a found block needs, if any: the factory only adds it when the outputs include a
 /// witness commitment. For a [`PrebuiltJob`](super::PrebuiltJob), they are the bytes
 /// handed over, as given.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the extranonce prefix, the coinbase bytes and each output script as hex, cut
+/// down to its first 255 bytes, and lists the first 16 coinbase outputs.
+#[derive(Clone)]
 pub struct StandardJob {
     origin: JobOrigin,
     extranonce_prefix: Vec<u8>,
@@ -52,6 +58,25 @@ pub struct StandardJob {
     coinbase_tx_prefix: Vec<u8>,
     coinbase_tx_suffix: Vec<u8>,
     job_message: NewMiningJobOwned,
+}
+
+impl core::fmt::Debug for StandardJob {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StandardJob")
+            .field("origin", &self.origin)
+            .field("extranonce_prefix", &HexPrefix(&self.extranonce_prefix))
+            .field(
+                "coinbase_outputs",
+                &FirstItems(
+                    self.coinbase_outputs.iter().map(DebugTxOut),
+                    MAX_DEBUG_ITEMS,
+                ),
+            )
+            .field("coinbase_tx_prefix", &HexPrefix(&self.coinbase_tx_prefix))
+            .field("coinbase_tx_suffix", &HexPrefix(&self.coinbase_tx_suffix))
+            .field("job_message", &self.job_message)
+            .finish()
+    }
 }
 
 impl Job for StandardJob {

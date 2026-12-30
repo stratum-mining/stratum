@@ -1,7 +1,10 @@
 use super::Job;
 use crate::{
     outputs::deserialize_template_outputs,
-    server::jobs::{error::ExtendedJobError, JobOrigin},
+    server::{
+        jobs::{error::ExtendedJobError, JobOrigin},
+        DebugTxOut, FirstItems, HexPrefix, MAX_DEBUG_ITEMS,
+    },
 };
 use binary_sv2::{Seq0255Owned, Sv2OptionOwned, U256Owned};
 use bitcoin::transaction::TxOut;
@@ -27,7 +30,10 @@ use template_distribution_sv2::NewTemplateOwned;
 /// A [`PrebuiltJob`](super::PrebuiltJob) is the exception: the crate did not build its
 /// coinbase, so both are its bytes as given, see
 /// [`from_prebuilt_job`](Self::from_prebuilt_job).
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the extranonce prefix, the coinbase bytes and each output script as hex, cut
+/// down to its first 255 bytes, and lists the first 16 coinbase outputs.
+#[derive(Clone)]
 pub struct ExtendedJob {
     origin: JobOrigin,
     extranonce_prefix: Vec<u8>,
@@ -35,6 +41,31 @@ pub struct ExtendedJob {
     coinbase_tx_prefix_with_bip141: Vec<u8>,
     coinbase_tx_suffix_with_bip141: Vec<u8>,
     job_message: NewExtendedMiningJobOwned,
+}
+
+impl core::fmt::Debug for ExtendedJob {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtendedJob")
+            .field("origin", &self.origin)
+            .field("extranonce_prefix", &HexPrefix(&self.extranonce_prefix))
+            .field(
+                "coinbase_outputs",
+                &FirstItems(
+                    self.coinbase_outputs.iter().map(DebugTxOut),
+                    MAX_DEBUG_ITEMS,
+                ),
+            )
+            .field(
+                "coinbase_tx_prefix_with_bip141",
+                &HexPrefix(&self.coinbase_tx_prefix_with_bip141),
+            )
+            .field(
+                "coinbase_tx_suffix_with_bip141",
+                &HexPrefix(&self.coinbase_tx_suffix_with_bip141),
+            )
+            .field("job_message", &self.job_message)
+            .finish()
+    }
 }
 
 impl Job for ExtendedJob {
