@@ -12,7 +12,7 @@
 //!   are not handed to another channel too early.
 use std::collections::{HashMap, VecDeque};
 
-use super::Job;
+use super::MeasuredJob;
 use crate::extranonce_manager::{prefix::RetiredExtranoncePrefixes, ExtranoncePrefix};
 
 /// Maximum number of future jobs a server channel retains while waiting for their activation.
@@ -22,6 +22,16 @@ use crate::extranonce_manager::{prefix::RetiredExtranoncePrefixes, ExtranoncePre
 /// server memory by streaming future templates while withholding `SetNewPrevHash`. On overflow,
 /// the oldest future job is evicted.
 pub(crate) const MAX_FUTURE_JOBS: usize = 16;
+
+/// Maximum estimated retained memory, in bytes, for a server channel's future jobs.
+///
+/// Complements [`MAX_FUTURE_JOBS`] when a peer inflates variable-length fields (for example,
+/// packing thousands of tiny coinbase outputs into a `B064K`). At 8 KiB per job slot
+/// (`16 × 8 KiB = 128 KiB`), ordinary jobs (~1.5–4.5 KiB) retain all [`MAX_FUTURE_JOBS`]
+/// entries; oversized jobs evict the oldest future jobs first while always keeping at least the
+/// most recently received future job so a single max-size job can still be activated and mined
+/// on.
+pub(crate) const MAX_FUTURE_JOBS_BYTES: usize = MAX_FUTURE_JOBS * 8 * 1024;
 
 /// Maximum number of past jobs a server channel retains under the current chain tip.
 ///
@@ -40,6 +50,20 @@ pub(crate) const MAX_FUTURE_JOBS: usize = 16;
 /// Constructors take a `max_past_jobs` override, falling back here on `None`/`Some(0)`.
 pub(crate) const MAX_PAST_JOBS: usize = 16;
 
+/// Maximum estimated retained memory, in bytes, for a server channel's past jobs at the default
+/// [`MAX_PAST_JOBS`] cap.
+///
+/// Complements [`MAX_PAST_JOBS`] against oversized peer jobs: each configured past-job slot
+/// carries an 8 KiB budget (`max_past_jobs × 8 KiB`, or `128 KiB` at the default of 16), so
+/// ordinary jobs retain the full `max_past_jobs` window while inflated jobs evict oldest-first
+/// down to at least one retained past job. Because tip transitions move `past_jobs` plus the
+/// single displaced `active_job` into `stale_jobs`, this also bounds stale-job memory to at
+/// most the past-job bound plus one job.
+pub(crate) const MAX_PAST_JOBS_BYTES: usize = MAX_PAST_JOBS * 8 * 1024;
+
+/// Per-slot byte budget used to derive a store's past-job memory bound from `max_past_jobs`.
+const PAST_JOB_BYTES_PER_SLOT: usize = MAX_PAST_JOBS_BYTES / MAX_PAST_JOBS;
+
 /// Internal implementation for tracking mining job states in SV2 server channels.
 ///
 /// Maintains collections for future, active, past, and stale jobs, and tracks template-to-job ID
@@ -53,19 +77,23 @@ pub(crate) const MAX_PAST_JOBS: usize = 16;
 /// A job installed or retiring under the ID of a past job replaces that one likewise: share
 /// validation resolves the active job first, so the namesake would never be reached.
 #[derive(Debug)]
-pub(crate) struct JobStore<T: Job> {
+pub(crate) struct JobStore<T: MeasuredJob> {
     future_template_to_job_id: HashMap<u64, u32>,
     // Future job IDs ordered by receipt, oldest at the front and newest at the back.
     // Replaced IDs move to the back; overflow evicts from the front.
     future_job_order: VecDeque<u32>,
     // Future jobs are indexed with job_id (u32)
     future_jobs: HashMap<u32, T>,
+    // Estimated retained memory, in bytes, of all entries currently in `future_jobs`.
+    future_jobs_bytes: usize,
     active_job: Option<T>,
     // Past jobs are indexed with job_id (u32)
     past_jobs: HashMap<u32, T>,
     // Past job IDs ordered by retirement, oldest at the front and newest at the back.
     // Replaced IDs move to the back; overflow evicts from the front.
     past_job_order: VecDeque<u32>,
+    // Estimated retained memory, in bytes, of all entries currently in `past_jobs`.
+    past_jobs_bytes: usize,
     // Stale jobs are indexed with job_id (u32)
     stale_jobs: HashMap<u32, T>,
     // Extranonce prefixes rotated out of the channel that are still referenced by at least one job
@@ -74,9 +102,11 @@ pub(crate) struct JobStore<T: Job> {
     // Cap on `past_jobs` under the current chain tip. Nonzero by construction: channel
     // constructors resolve `None`/`Some(0)` to `MAX_PAST_JOBS` before reaching here.
     max_past_jobs: usize,
+    // Byte cap on `past_jobs` derived from `max_past_jobs * PAST_JOB_BYTES_PER_SLOT`.
+    max_past_jobs_bytes: usize,
 }
 
-impl<T: Job> JobStore<T> {
+impl<T: MeasuredJob> JobStore<T> {
     /// Creates a new empty job store retaining at most `max_past_jobs` past jobs under the
     /// current chain tip.
     pub fn new(max_past_jobs: usize) -> Self {
@@ -88,23 +118,26 @@ impl<T: Job> JobStore<T> {
             future_template_to_job_id: HashMap::new(),
             future_job_order: VecDeque::new(),
             future_jobs: HashMap::new(),
+            future_jobs_bytes: 0,
             active_job: None,
             past_jobs: HashMap::new(),
             past_job_order: VecDeque::new(),
+            past_jobs_bytes: 0,
             stale_jobs: HashMap::new(),
             retired_extranonce_prefixes: RetiredExtranoncePrefixes::default(),
             max_past_jobs,
+            max_past_jobs_bytes: max_past_jobs.saturating_mul(PAST_JOB_BYTES_PER_SLOT),
         }
     }
 }
 
-impl<T: Job> Default for JobStore<T> {
+impl<T: MeasuredJob> Default for JobStore<T> {
     fn default() -> Self {
         Self::new(MAX_PAST_JOBS)
     }
 }
 
-impl<T: Job> JobStore<T> {
+impl<T: MeasuredJob> JobStore<T> {
     /// Adds a future job, mapped from `template_id` when it came from a template.
     ///
     /// If the template ID was already mapped to a future job, that job is dropped, since it could
@@ -112,40 +145,57 @@ impl<T: Job> JobStore<T> {
     /// future job stored under the new job's ID is dropped too, along with its template mapping,
     /// if any.
     ///
-    /// At most `MAX_FUTURE_JOBS` future jobs are kept: storing a new one beyond that limit evicts
-    /// the oldest, since the number of future templates is peer-controlled and must not grow
-    /// memory unboundedly.
+    /// At most `MAX_FUTURE_JOBS` future jobs and `MAX_FUTURE_JOBS_BYTES` of estimated memory are
+    /// kept: storing a new one beyond either limit evicts the oldest, while always keeping at
+    /// least the newest job so a single max-size job can still be activated.
     ///
     /// Returns the new job's ID.
     pub fn add_future_job(&mut self, template_id: Option<u64>, new_job: T) -> u32 {
         let mut dropped_job = false;
 
         let new_job_id = new_job.get_job_id();
+        let new_job_bytes = new_job.memory_bytes();
         if let Some(template_id) = template_id {
             if let Some(old_job_id) = self
                 .future_template_to_job_id
                 .insert(template_id, new_job_id)
             {
-                self.future_jobs.remove(&old_job_id);
+                if let Some(removed) = self.future_jobs.remove(&old_job_id) {
+                    self.future_jobs_bytes = self
+                        .future_jobs_bytes
+                        .saturating_sub(removed.memory_bytes());
+                }
                 dropped_job = true;
             }
         }
         // a job stored under the same job ID is replaced as well; its template, if any, could
         // only resolve to the new job now, so it leaves the mapping
-        if self.future_jobs.insert(new_job_id, new_job).is_some() {
+        if let Some(replaced) = self.future_jobs.insert(new_job_id, new_job) {
+            self.future_jobs_bytes = self
+                .future_jobs_bytes
+                .saturating_sub(replaced.memory_bytes());
             self.future_template_to_job_id
                 .retain(|id, job_id| Some(*id) == template_id || *job_id != new_job_id);
             dropped_job = true;
         }
+        self.future_jobs_bytes = self.future_jobs_bytes.saturating_add(new_job_bytes);
 
         // dropped jobs leave the eviction order; a replaced job ID moves to its back
         self.future_job_order
             .retain(|id| *id != new_job_id && self.future_jobs.contains_key(id));
         self.future_job_order.push_back(new_job_id);
 
-        if self.future_jobs.len() > MAX_FUTURE_JOBS {
-            if let Some(evicted_job_id) = self.future_job_order.pop_front() {
-                self.future_jobs.remove(&evicted_job_id);
+        while self.future_jobs.len() > 1
+            && (self.future_jobs.len() > MAX_FUTURE_JOBS
+                || self.future_jobs_bytes > MAX_FUTURE_JOBS_BYTES)
+        {
+            let Some(evicted_job_id) = self.future_job_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.future_jobs.remove(&evicted_job_id) {
+                self.future_jobs_bytes = self
+                    .future_jobs_bytes
+                    .saturating_sub(evicted.memory_bytes());
                 self.future_template_to_job_id
                     .retain(|_, job_id| *job_id != evicted_job_id);
                 dropped_job = true;
@@ -159,34 +209,71 @@ impl<T: Job> JobStore<T> {
             self.prune_retired_extranonce_prefixes();
         }
 
+        debug_assert_eq!(self.future_job_order.len(), self.future_jobs.len());
+        debug_assert_eq!(
+            self.future_jobs_bytes,
+            self.future_jobs
+                .values()
+                .map(MeasuredJob::memory_bytes)
+                .sum::<usize>()
+        );
+
         new_job_id
     }
 
-    /// Moves a displaced job into past jobs, evicting the oldest past job beyond this store's
-    /// `max_past_jobs`. A share against an evicted job is rejected as `InvalidJobId` even though
-    /// it would otherwise have been accepted and credited: a bounded loss of creditable work,
-    /// the price of bounding memory under a hostile upstream.
+    /// Moves a displaced job into past jobs, evicting the oldest past jobs beyond this store's
+    /// `max_past_jobs` or `max_past_jobs_bytes` while keeping at least the newly retired job.
+    /// A share against an evicted job is rejected as `InvalidJobId` even though it would
+    /// otherwise have been accepted and credited: a bounded loss of creditable work, the price of
+    /// bounding memory under a hostile upstream.
     ///
-    /// Returns the evicted job's ID, if any, so callers can drop metadata they key by job ID.
-    fn retire_to_past(&mut self, job: T) -> Option<u32> {
+    /// Returns every evicted job's ID so callers can drop metadata they key by job ID.
+    fn retire_to_past(&mut self, job: T) -> Vec<u32> {
         let job_id = job.get_job_id();
-        self.past_jobs.insert(job_id, job);
+        let job_bytes = job.memory_bytes();
+        let replaced = if let Some(old_job) = self.past_jobs.insert(job_id, job) {
+            self.past_jobs_bytes = self.past_jobs_bytes.saturating_sub(old_job.memory_bytes());
+            true
+        } else {
+            false
+        };
+        self.past_jobs_bytes = self.past_jobs_bytes.saturating_add(job_bytes);
 
         // a replaced job_id moves to the back of the eviction order
         self.past_job_order.retain(|id| *id != job_id);
         self.past_job_order.push_back(job_id);
 
-        if self.past_jobs.len() > self.max_past_jobs {
-            if let Some(evicted_job_id) = self.past_job_order.pop_front() {
-                self.past_jobs.remove(&evicted_job_id);
-                // the evicted job may have been the last one holding a retired extranonce
-                // prefix alive; release such slots now rather than at the next chain
-                // transition, which a peer can withhold
-                self.prune_retired_extranonce_prefixes();
-                return Some(evicted_job_id);
+        let mut evicted_job_ids = Vec::new();
+        while self.past_jobs.len() > 1
+            && (self.past_jobs.len() > self.max_past_jobs
+                || self.past_jobs_bytes > self.max_past_jobs_bytes)
+        {
+            let Some(evicted_job_id) = self.past_job_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.past_jobs.remove(&evicted_job_id) {
+                self.past_jobs_bytes = self.past_jobs_bytes.saturating_sub(evicted.memory_bytes());
+                evicted_job_ids.push(evicted_job_id);
             }
         }
-        None
+
+        if replaced || !evicted_job_ids.is_empty() {
+            // an evicted or replaced job may have been the last one holding a retired extranonce
+            // prefix alive; release such slots now rather than at the next chain transition,
+            // which a peer can withhold
+            self.prune_retired_extranonce_prefixes();
+        }
+
+        debug_assert_eq!(self.past_job_order.len(), self.past_jobs.len());
+        debug_assert_eq!(
+            self.past_jobs_bytes,
+            self.past_jobs
+                .values()
+                .map(MeasuredJob::memory_bytes)
+                .sum::<usize>()
+        );
+
+        evicted_job_ids
     }
 
     /// Moves the active job (if any) into past jobs without the `max_past_jobs` cap and without
@@ -200,7 +287,11 @@ impl<T: Job> JobStore<T> {
     fn retire_active_to_past_uncapped(&mut self) {
         if let Some(active_job) = self.active_job.take() {
             let job_id = active_job.get_job_id();
-            self.past_jobs.insert(job_id, active_job);
+            let job_bytes = active_job.memory_bytes();
+            if let Some(old_job) = self.past_jobs.insert(job_id, active_job) {
+                self.past_jobs_bytes = self.past_jobs_bytes.saturating_sub(old_job.memory_bytes());
+            }
+            self.past_jobs_bytes = self.past_jobs_bytes.saturating_add(job_bytes);
 
             // a replaced job_id moves to the back of the eviction order
             self.past_job_order.retain(|id| *id != job_id);
@@ -210,28 +301,29 @@ impl<T: Job> JobStore<T> {
 
     /// Adds an active job, moving the previous active job (if any) to past jobs.
     ///
-    /// At most `max_past_jobs` past jobs are kept: retiring one beyond that limit evicts the
-    /// oldest (giving up shares that would still have been creditable), and its ID is returned
-    /// so callers can drop metadata they key by job ID (e.g. the per-job target mapping of
-    /// standard and extended channels).
-    pub fn add_active_job(&mut self, job: T) -> Option<u32> {
+    /// At most `max_past_jobs` past jobs and `max_past_jobs_bytes` of estimated memory are kept:
+    /// retiring one beyond either limit evicts the oldest (giving up shares that would still have
+    /// been creditable), and every evicted ID is returned so callers can drop metadata they key
+    /// by job ID (e.g. the per-job target mapping of standard and extended channels).
+    pub fn add_active_job(&mut self, job: T) -> Vec<u32> {
         let job_id = job.get_job_id();
         // an ID names one job: a stale or past namesake is dropped, as share validation
         // resolves the active job first and would never reach it
         self.stale_jobs.remove(&job_id);
         // the new job is installed before the displaced one is retired: retirement may prune
         // retired extranonce prefixes, and the new job is a live user of its bytes
-        let evicted_job_id = match self.active_job.replace(job) {
+        let evicted_job_ids = match self.active_job.replace(job) {
             Some(displaced_job) => self.retire_to_past(displaced_job),
-            None => None,
+            None => Vec::new(),
         };
         // the displaced job may itself carry the new job's ID, so the past namesake is dropped
         // only now; it may have been the last one holding a retired extranonce prefix alive
-        if self.past_jobs.remove(&job_id).is_some() {
+        if let Some(removed) = self.past_jobs.remove(&job_id) {
+            self.past_jobs_bytes = self.past_jobs_bytes.saturating_sub(removed.memory_bytes());
             self.past_job_order.retain(|id| *id != job_id);
             self.prune_retired_extranonce_prefixes();
         }
-        evicted_job_id
+        evicted_job_ids
     }
 
     /// Replaces the active job, dropping the previous active job (if any).
@@ -287,6 +379,7 @@ impl<T: Job> JobStore<T> {
         self.future_jobs.clear();
         self.future_template_to_job_id.clear();
         self.future_job_order.clear();
+        self.future_jobs_bytes = 0;
 
         self.mark_past_jobs_as_stale();
         // the activated job may reuse the ID of a job that just went stale; an ID names either
@@ -319,6 +412,7 @@ impl<T: Job> JobStore<T> {
         // Transfer past jobs to stale jobs collection and reset past jobs to empty
         self.stale_jobs = std::mem::take(&mut self.past_jobs);
         self.past_job_order.clear();
+        self.past_jobs_bytes = 0;
         // jobs that just went stale can no longer accept shares, so any retired extranonce prefix
         // they were the last reference to is now releasable
         self.prune_retired_extranonce_prefixes();
@@ -381,10 +475,36 @@ impl<T: Job> JobStore<T> {
     pub fn get_stale_job(&self, job_id: u32) -> Option<&T> {
         self.stale_jobs.get(&job_id)
     }
+
+    #[cfg(test)]
+    pub(crate) fn future_jobs_len(&self) -> usize {
+        self.future_jobs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn future_jobs_bytes(&self) -> usize {
+        self.future_jobs_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn past_jobs_len(&self) -> usize {
+        self.past_jobs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn past_jobs_bytes(&self) -> usize {
+        self.past_jobs_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stale_jobs_len(&self) -> usize {
+        self.stale_jobs.len()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Job;
     use super::*;
     use crate::extranonce_manager::ExtranonceAllocator;
 
@@ -402,6 +522,12 @@ mod tests {
         }
 
         fn activate(&mut self, _prev_hash_ntime_start: u32) {}
+    }
+
+    impl MeasuredJob for DummyJob {
+        fn memory_bytes(&self) -> usize {
+            core::mem::size_of::<Self>()
+        }
     }
 
     #[test]
@@ -441,11 +567,11 @@ mod tests {
         let mut store = JobStore::new(custom_cap);
 
         for job_id in 0..10u32 {
-            let evicted_job_id = store.add_active_job(DummyJob { job_id });
+            let evicted_job_ids = store.add_active_job(DummyJob { job_id });
             if job_id as usize > custom_cap {
-                assert_eq!(evicted_job_id, Some(job_id - custom_cap as u32 - 1));
+                assert_eq!(evicted_job_ids, vec![job_id - custom_cap as u32 - 1]);
             } else {
-                assert_eq!(evicted_job_id, None);
+                assert!(evicted_job_ids.is_empty());
             }
         }
 
@@ -471,13 +597,13 @@ mod tests {
 
         let flood_size = 10_000u32;
         for job_id in 0..flood_size {
-            let evicted_job_id = store.add_active_job(DummyJob { job_id });
+            let evicted_job_ids = store.add_active_job(DummyJob { job_id });
             // the first eviction happens once MAX_PAST_JOBS past jobs already exist; from
             // then on each retirement evicts the oldest and reports its ID
             if job_id as usize > MAX_PAST_JOBS {
-                assert_eq!(evicted_job_id, Some(job_id - MAX_PAST_JOBS as u32 - 1));
+                assert_eq!(evicted_job_ids, vec![job_id - MAX_PAST_JOBS as u32 - 1]);
             } else {
-                assert_eq!(evicted_job_id, None);
+                assert!(evicted_job_ids.is_empty());
             }
         }
 
@@ -509,6 +635,12 @@ mod tests {
         }
 
         fn activate(&mut self, _prev_hash_ntime_start: u32) {}
+    }
+
+    impl MeasuredJob for PrefixedJob {
+        fn memory_bytes(&self) -> usize {
+            core::mem::size_of::<Self>() + self.prefix.capacity()
+        }
     }
 
     #[test]
@@ -780,12 +912,12 @@ mod tests {
         store.add_active_job(DummyJob { job_id: 1 });
 
         // past: {1, 2}, active: 1; retiring it again overwrites past job 1
-        assert_eq!(store.add_active_job(DummyJob { job_id: 3 }), None);
+        assert!(store.add_active_job(DummyJob { job_id: 3 }).is_empty());
         assert_eq!(store.past_job_order, VecDeque::from(vec![2, 1]));
         assert_eq!(store.past_jobs.len(), 2);
 
         // the cap evicts 2, the oldest, rather than the re-retired 1
-        assert_eq!(store.add_active_job(DummyJob { job_id: 4 }), Some(2));
+        assert_eq!(store.add_active_job(DummyJob { job_id: 4 }), vec![2]);
         assert!(store.get_past_job(1).is_some());
         assert!(store.get_past_job(3).is_some());
     }
@@ -822,7 +954,7 @@ mod tests {
                 job_id: 3,
                 prefix: old_prefix_bytes,
             }),
-            Some(1)
+            vec![1]
         );
         assert_eq!(store.retired_extranonce_prefixes.len(), 1);
     }
@@ -839,10 +971,157 @@ mod tests {
 
         // past: {2, 1}, active: 3; installing job 1 again drops the past namesake, and the
         // retiring job 3 fits the cap, so nothing is evicted
-        assert_eq!(store.add_active_job(DummyJob { job_id: 1 }), None);
+        assert!(store.add_active_job(DummyJob { job_id: 1 }).is_empty());
         assert!(store.get_past_job(1).is_none());
         assert_eq!(store.get_active_job().unwrap().get_job_id(), 1);
         assert_eq!(store.past_job_order, VecDeque::from(vec![2, 3]));
         assert_eq!(store.past_jobs.len(), 2);
+    }
+
+    struct SizedJob {
+        job_id: u32,
+        prefix: Vec<u8>,
+        bytes: usize,
+    }
+
+    impl Job for SizedJob {
+        fn get_job_id(&self) -> u32 {
+            self.job_id
+        }
+
+        fn get_extranonce_prefix(&self) -> &[u8] {
+            &self.prefix
+        }
+
+        fn activate(&mut self, _prev_hash_ntime_start: u32) {}
+    }
+
+    impl MeasuredJob for SizedJob {
+        fn memory_bytes(&self) -> usize {
+            self.bytes
+        }
+    }
+
+    #[test]
+    fn future_jobs_are_bounded_by_memory() {
+        let mut store = JobStore::new(MAX_PAST_JOBS);
+        let mut allocator = ExtranonceAllocator::new(vec![], 1, 2, 0, [0; 16]).unwrap();
+        let old_prefix = allocator.allocate_extended(0).unwrap();
+        let old_prefix_bytes = old_prefix.as_bytes().to_vec();
+
+        // Store 4 small jobs under a retired prefix (well within count & byte caps).
+        for i in 0..4u32 {
+            store.add_future_job(
+                Some(i as u64),
+                SizedJob {
+                    job_id: i,
+                    prefix: old_prefix_bytes.clone(),
+                    bytes: 4 * 1024,
+                },
+            );
+        }
+        store.retire_extranonce_prefix(old_prefix.into());
+        assert_eq!(store.retired_extranonce_prefixes.len(), 1);
+        assert_eq!(store.future_jobs.len(), 4);
+
+        // One oversized job (> MAX_FUTURE_JOBS_BYTES) evicts all 4 older jobs, clears their
+        // template mappings, releases their retired prefix, and stays retained itself so it can
+        // still be activated.
+        let oversized_bytes = MAX_FUTURE_JOBS_BYTES * 4;
+        store.add_future_job(
+            Some(100),
+            SizedJob {
+                job_id: 100,
+                prefix: vec![9u8],
+                bytes: oversized_bytes,
+            },
+        );
+        assert_eq!(store.future_jobs.len(), 1);
+        assert_eq!(store.future_jobs_bytes, oversized_bytes);
+        assert_eq!(store.retired_extranonce_prefixes.len(), 0);
+        for i in 0..4u32 {
+            assert!(store.get_future_job(i).is_none());
+            assert!(store.get_future_job_id_from_template_id(i as u64).is_none());
+        }
+        assert_eq!(store.get_future_job_id_from_template_id(100), Some(100));
+
+        // Flooding additional oversized jobs never retains more than one.
+        for i in 101..120u32 {
+            store.add_future_job(
+                Some(i as u64),
+                SizedJob {
+                    job_id: i,
+                    prefix: vec![9u8],
+                    bytes: oversized_bytes,
+                },
+            );
+            assert_eq!(store.future_jobs.len(), 1);
+            assert_eq!(store.future_jobs_bytes, oversized_bytes);
+        }
+
+        // The single surviving oversized future job can still be activated.
+        assert!(store.activate_future_job(119, 1_700_000_000));
+        assert_eq!(store.future_jobs_bytes, 0);
+        assert_eq!(store.get_active_job().map(|j| j.get_job_id()), Some(119));
+    }
+
+    #[test]
+    fn past_and_stale_jobs_are_bounded_by_memory() {
+        let mut store = JobStore::new(MAX_PAST_JOBS);
+        let mut allocator = ExtranonceAllocator::new(vec![], 1, 2, 0, [0; 16]).unwrap();
+        let old_prefix = allocator.allocate_extended(0).unwrap();
+        let old_prefix_bytes = old_prefix.as_bytes().to_vec();
+
+        // Populate 4 small past jobs under a retired prefix plus 1 active oversized job.
+        for i in 0..4u32 {
+            assert!(store
+                .add_active_job(SizedJob {
+                    job_id: i,
+                    prefix: old_prefix_bytes.clone(),
+                    bytes: 4 * 1024,
+                })
+                .is_empty());
+        }
+        store.retire_extranonce_prefix(old_prefix.into());
+
+        let oversized_bytes = MAX_PAST_JOBS_BYTES * 4;
+        assert!(store
+            .add_active_job(SizedJob {
+                job_id: 4,
+                prefix: vec![9u8],
+                bytes: oversized_bytes,
+            })
+            .is_empty());
+        assert_eq!(store.past_jobs.len(), 4);
+        assert_eq!(store.retired_extranonce_prefixes.len(), 1);
+
+        // Retiring the oversized job evicts all 4 older small jobs in one call and prunes their
+        // retired prefix.
+        let evicted = store.add_active_job(SizedJob {
+            job_id: 5,
+            prefix: vec![9u8],
+            bytes: oversized_bytes,
+        });
+        assert_eq!(evicted, vec![0, 1, 2, 3]);
+        assert_eq!(store.past_jobs.len(), 1);
+        assert_eq!(store.past_jobs_bytes, oversized_bytes);
+        assert_eq!(store.retired_extranonce_prefixes.len(), 0);
+        assert!(store.get_past_job(4).is_some());
+
+        // Tip transition drains past + displaced active into stale_jobs (at most 2 oversized jobs)
+        // and resets past_jobs_bytes.
+        store.add_future_job(
+            Some(50),
+            SizedJob {
+                job_id: 50,
+                prefix: vec![9u8],
+                bytes: 4 * 1024,
+            },
+        );
+        assert!(store.activate_future_job(50, 1_700_000_000));
+        assert_eq!(store.past_jobs_bytes, 0);
+        assert_eq!(store.stale_jobs.len(), 2);
+        assert!(store.get_stale_job(4).is_some());
+        assert!(store.get_stale_job(5).is_some());
     }
 }

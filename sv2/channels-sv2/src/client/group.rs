@@ -6,7 +6,9 @@
 //! to the channels themselves.
 
 extern crate alloc;
-use super::{HashMap, HashSet, MAX_FUTURE_JOBS};
+use super::{
+    new_extended_mining_job_memory_bytes, HashMap, HashSet, MAX_FUTURE_JOBS, MAX_FUTURE_JOBS_BYTES,
+};
 use crate::client::error::GroupChannelError;
 use alloc::collections::VecDeque;
 use mining_sv2::{NewExtendedMiningJobOwned, SetNewPrevHashOwned as SetNewPrevHashMp};
@@ -34,6 +36,8 @@ pub struct GroupChannel {
     /// Future job IDs ordered by receipt, oldest at the front and newest at the back.
     /// Replaced IDs move to the back; overflow evicts from the front.
     future_job_order: VecDeque<u32>,
+    /// Estimated retained memory, in bytes, of all entries currently in `future_jobs`.
+    future_jobs_bytes: usize,
     /// Currently active mining job for the group channel
     active_job: Option<NewExtendedMiningJobOwned>,
     /// Full extranonce size for jobs associated with this group channel.
@@ -51,6 +55,7 @@ impl GroupChannel {
             channel_ids: HashSet::new(),
             future_jobs: HashMap::new(),
             future_job_order: VecDeque::new(),
+            future_jobs_bytes: 0,
             active_job: None,
             full_extranonce_size: None,
         }
@@ -164,7 +169,9 @@ impl GroupChannel {
     ///
     /// - If `ntime_start` is present, sets this job as active.
     /// - If `ntime_start` is empty, stores it as a future job. At most [`MAX_FUTURE_JOBS`] future
-    ///   jobs are kept: storing a new one beyond that limit evicts the oldest.
+    ///   jobs and [`MAX_FUTURE_JOBS_BYTES`] of estimated memory are kept: storing a new one beyond
+    ///   either limit evicts the oldest, while always keeping at least the newest job so a single
+    ///   max-size job can still be activated.
     pub fn on_new_extended_mining_job(
         &mut self,
         new_extended_mining_job: NewExtendedMiningJobOwned,
@@ -175,17 +182,40 @@ impl GroupChannel {
             }
             None => {
                 let job_id = new_extended_mining_job.job_id;
-                self.future_jobs.insert(job_id, new_extended_mining_job);
+                let job_bytes = new_extended_mining_job_memory_bytes(&new_extended_mining_job);
+                if let Some(replaced) = self.future_jobs.insert(job_id, new_extended_mining_job) {
+                    self.future_jobs_bytes = self
+                        .future_jobs_bytes
+                        .saturating_sub(new_extended_mining_job_memory_bytes(&replaced));
+                }
+                self.future_jobs_bytes = self.future_jobs_bytes.saturating_add(job_bytes);
 
                 // a replaced job_id moves to the back of the eviction order
                 self.future_job_order.retain(|id| *id != job_id);
                 self.future_job_order.push_back(job_id);
 
-                if self.future_jobs.len() > MAX_FUTURE_JOBS {
-                    if let Some(evicted_job_id) = self.future_job_order.pop_front() {
-                        self.future_jobs.remove(&evicted_job_id);
+                while self.future_jobs.len() > 1
+                    && (self.future_jobs.len() > MAX_FUTURE_JOBS
+                        || self.future_jobs_bytes > MAX_FUTURE_JOBS_BYTES)
+                {
+                    let Some(evicted_job_id) = self.future_job_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(evicted) = self.future_jobs.remove(&evicted_job_id) {
+                        self.future_jobs_bytes = self
+                            .future_jobs_bytes
+                            .saturating_sub(new_extended_mining_job_memory_bytes(&evicted));
                     }
                 }
+
+                debug_assert_eq!(self.future_job_order.len(), self.future_jobs.len());
+                debug_assert_eq!(
+                    self.future_jobs_bytes,
+                    self.future_jobs
+                        .values()
+                        .map(new_extended_mining_job_memory_bytes)
+                        .sum::<usize>()
+                );
             }
         }
     }
@@ -215,6 +245,7 @@ impl GroupChannel {
         // all other future jobs are now useless
         self.future_jobs.clear();
         self.future_job_order.clear();
+        self.future_jobs_bytes = 0;
         Ok(())
     }
 }
@@ -267,6 +298,55 @@ mod tests {
         for job_id in flood_size - MAX_FUTURE_JOBS as u32..flood_size {
             assert!(group_channel.get_future_job(job_id).is_some());
         }
+    }
+
+    #[test]
+    fn test_future_jobs_are_bounded_by_memory() {
+        let mut group_channel = GroupChannel::new(1);
+
+        let max_size_job = NewExtendedMiningJobOwned {
+            channel_id: 1,
+            job_id: 0,
+            ntime_start: Sv2Option::new(None),
+            version: 536870912,
+            version_rolling_allowed: true,
+            coinbase_tx_prefix: vec![0xaa; u16::MAX as usize].try_into().unwrap(),
+            coinbase_tx_suffix: vec![0xbb; u16::MAX as usize].try_into().unwrap(),
+            merkle_path: vec![[0x11; 32].into(); 255].try_into().unwrap(),
+        };
+        let single_job_bytes = new_extended_mining_job_memory_bytes(&max_size_job);
+        assert!(single_job_bytes > MAX_FUTURE_JOBS_BYTES);
+
+        let flood_size = (MAX_FUTURE_JOBS * 2) as u32;
+        for job_id in 0..flood_size {
+            let mut job = max_size_job.clone();
+            job.job_id = job_id;
+            group_channel.on_new_extended_mining_job(job);
+            assert_eq!(group_channel.get_future_jobs_count(), 1);
+            assert_eq!(group_channel.future_jobs_bytes, single_job_bytes);
+        }
+
+        for job_id in 0..flood_size - 1 {
+            assert!(group_channel.get_future_job(job_id).is_none());
+        }
+        assert!(group_channel.get_future_job(flood_size - 1).is_some());
+
+        // The surviving max-size future job can still be activated.
+        let set_new_prev_hash = SetNewPrevHashMp {
+            channel_id: 1,
+            job_id: flood_size - 1,
+            prev_hash: [0u8; 32].into(),
+            nbits: 503543726,
+            ntime_start: 1746839905,
+        };
+        group_channel
+            .on_set_new_prev_hash(set_new_prev_hash)
+            .unwrap();
+        assert_eq!(group_channel.future_jobs_bytes, 0);
+        assert_eq!(
+            group_channel.get_active_job().map(|j| j.job_id),
+            Some(flood_size - 1)
+        );
     }
 
     #[test]

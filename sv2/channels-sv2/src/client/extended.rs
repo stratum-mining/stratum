@@ -4,7 +4,10 @@
 //! **Extended Channel** within a mining client.
 
 extern crate alloc;
-use super::{HashMap, MAX_FUTURE_JOBS, MAX_PAST_JOBS};
+use super::{
+    new_extended_mining_job_heap_bytes, HashMap, MAX_FUTURE_JOBS, MAX_FUTURE_JOBS_BYTES,
+    MAX_PAST_JOBS, PAST_JOB_BYTES_PER_SLOT,
+};
 use crate::{
     bip141::{coinbase_witness, marker_flag_len, try_strip_bip141},
     chain_tip::ChainTip,
@@ -50,6 +53,15 @@ pub struct ExtendedJob {
     pub target: Target,
 }
 
+impl ExtendedJob {
+    /// Estimates the retained memory (struct + heap buffers) of this job, in bytes.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + new_extended_mining_job_heap_bytes(&self.job_message)
+            + self.extranonce_prefix.capacity()
+    }
+}
+
 /// Mining Client abstraction for the state management of an Sv2 Extended Channel.
 ///
 /// This struct encapsulates all channel-specific state for a mining client, including:
@@ -91,17 +103,23 @@ pub struct ExtendedChannel {
     // Future job IDs ordered by receipt, oldest at the front and newest at the back.
     // Replaced IDs move to the back; overflow evicts from the front.
     future_job_order: VecDeque<u32>,
+    // Estimated retained memory, in bytes, of all entries currently in `future_jobs`.
+    future_jobs_bytes: usize,
     active_job: Option<ExtendedJob>,
     // past jobs are indexed with job_id (u32)
     past_jobs: HashMap<u32, ExtendedJob>,
     // Past job IDs ordered by retirement, oldest at the front and newest at the back.
     // Replaced IDs move to the back; overflow evicts from the front.
     past_job_order: VecDeque<u32>,
+    // Estimated retained memory, in bytes, of all entries currently in `past_jobs`.
+    past_jobs_bytes: usize,
     // stale jobs are indexed with job_id (u32)
     stale_jobs: HashMap<u32, ExtendedJob>,
     // Cap on `past_jobs` under the current chain tip, resolved from the constructor's
     // `Option<usize>`; `None` and `Some(0)` both resolve to `MAX_PAST_JOBS`.
     max_past_jobs: usize,
+    // Byte cap on `past_jobs` derived from `max_past_jobs * PAST_JOB_BYTES_PER_SLOT`.
+    max_past_jobs_bytes: usize,
     share_accounting: ShareAccounting,
     chain_tip: Option<ChainTip>,
     // extranonce prefixes rotated out of the channel that are still referenced by at least one
@@ -161,11 +179,14 @@ impl ExtendedChannel {
             version_rolling,
             future_jobs: HashMap::new(),
             future_job_order: VecDeque::new(),
+            future_jobs_bytes: 0,
             active_job: None,
             past_jobs: HashMap::new(),
             past_job_order: VecDeque::new(),
+            past_jobs_bytes: 0,
             stale_jobs: HashMap::new(),
             max_past_jobs,
+            max_past_jobs_bytes: max_past_jobs.saturating_mul(PAST_JOB_BYTES_PER_SLOT),
             share_accounting: ShareAccounting::new(),
             chain_tip: None,
             retired_extranonce_prefixes: RetiredExtranoncePrefixes::default(),
@@ -501,22 +522,34 @@ impl ExtendedChannel {
             }
             None => {
                 let job_id = new_extended_mining_job.job_id;
-                self.future_jobs.insert(
-                    job_id,
-                    ExtendedJob {
-                        job_message: new_extended_mining_job,
-                        extranonce_prefix: self.extranonce_prefix.as_bytes().to_vec(),
-                        target: self.target,
-                    },
-                );
+                let future_job = ExtendedJob {
+                    job_message: new_extended_mining_job,
+                    extranonce_prefix: self.extranonce_prefix.as_bytes().to_vec(),
+                    target: self.target,
+                };
+                let job_bytes = future_job.memory_bytes();
+                if let Some(replaced) = self.future_jobs.insert(job_id, future_job) {
+                    self.future_jobs_bytes = self
+                        .future_jobs_bytes
+                        .saturating_sub(replaced.memory_bytes());
+                }
+                self.future_jobs_bytes = self.future_jobs_bytes.saturating_add(job_bytes);
 
                 // a replaced job_id moves to the back of the eviction order
                 self.future_job_order.retain(|id| *id != job_id);
                 self.future_job_order.push_back(job_id);
 
-                if self.future_jobs.len() > MAX_FUTURE_JOBS {
-                    if let Some(evicted_job_id) = self.future_job_order.pop_front() {
-                        self.future_jobs.remove(&evicted_job_id);
+                while self.future_jobs.len() > 1
+                    && (self.future_jobs.len() > MAX_FUTURE_JOBS
+                        || self.future_jobs_bytes > MAX_FUTURE_JOBS_BYTES)
+                {
+                    let Some(evicted_job_id) = self.future_job_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(evicted) = self.future_jobs.remove(&evicted_job_id) {
+                        self.future_jobs_bytes = self
+                            .future_jobs_bytes
+                            .saturating_sub(evicted.memory_bytes());
                     }
                 }
 
@@ -524,6 +557,15 @@ impl ExtendedChannel {
                 // extranonce prefix alive; release such slots now rather than at the next chain
                 // transition, which the upstream can withhold
                 self.prune_retired_extranonce_prefixes();
+
+                debug_assert_eq!(self.future_job_order.len(), self.future_jobs.len());
+                debug_assert_eq!(
+                    self.future_jobs_bytes,
+                    self.future_jobs
+                        .values()
+                        .map(ExtendedJob::memory_bytes)
+                        .sum::<usize>()
+                );
             }
         }
 
@@ -662,21 +704,32 @@ impl ExtendedChannel {
         Ok(())
     }
 
-    // Moves a displaced job into past jobs, evicting the oldest past job beyond
-    // [`MAX_PAST_JOBS`]. A share against an evicted job is rejected as `InvalidJobId` even
-    // though it would otherwise have been accepted and propagated: a bounded loss of
-    // creditable work, the price of bounding memory under a hostile upstream.
+    // Moves a displaced job into past jobs, evicting the oldest past jobs beyond
+    // `max_past_jobs` or `max_past_jobs_bytes` while keeping at least the newly retired job.
+    // A share against an evicted job is rejected as `InvalidJobId` even though it would
+    // otherwise have been accepted and propagated: a bounded loss of creditable work, the price
+    // of bounding memory under a hostile upstream.
     fn retire_job_to_past(&mut self, job: ExtendedJob) {
         let job_id = job.job_message.job_id;
-        self.past_jobs.insert(job_id, job);
+        let job_bytes = job.memory_bytes();
+        if let Some(replaced) = self.past_jobs.insert(job_id, job) {
+            self.past_jobs_bytes = self.past_jobs_bytes.saturating_sub(replaced.memory_bytes());
+        }
+        self.past_jobs_bytes = self.past_jobs_bytes.saturating_add(job_bytes);
 
         // a replaced job_id moves to the back of the eviction order
         self.past_job_order.retain(|id| *id != job_id);
         self.past_job_order.push_back(job_id);
 
-        if self.past_jobs.len() > self.max_past_jobs {
-            if let Some(evicted_job_id) = self.past_job_order.pop_front() {
-                self.past_jobs.remove(&evicted_job_id);
+        while self.past_jobs.len() > 1
+            && (self.past_jobs.len() > self.max_past_jobs
+                || self.past_jobs_bytes > self.max_past_jobs_bytes)
+        {
+            let Some(evicted_job_id) = self.past_job_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.past_jobs.remove(&evicted_job_id) {
+                self.past_jobs_bytes = self.past_jobs_bytes.saturating_sub(evicted.memory_bytes());
             }
         }
 
@@ -684,6 +737,15 @@ impl ExtendedChannel {
         // prefix alive; release such slots now rather than at the next chain transition, which
         // the upstream can withhold
         self.prune_retired_extranonce_prefixes();
+
+        debug_assert_eq!(self.past_job_order.len(), self.past_jobs.len());
+        debug_assert_eq!(
+            self.past_jobs_bytes,
+            self.past_jobs
+                .values()
+                .map(ExtendedJob::memory_bytes)
+                .sum::<usize>()
+        );
     }
 
     // Drops every retired extranonce prefix that no future, active or past job still references,
@@ -728,10 +790,12 @@ impl ExtendedChannel {
         // all other future jobs are now useless
         self.future_jobs.clear();
         self.future_job_order.clear();
+        self.future_jobs_bytes = 0;
 
         // mark all past jobs as stale, so that shares are not propagated
         self.stale_jobs = core::mem::take(&mut self.past_jobs);
         self.past_job_order.clear();
+        self.past_jobs_bytes = 0;
 
         // the previously active job belongs to the old chain tip, so it goes stale with them.
         // without this, a share arriving before the next SetCustomMiningJobSuccess would still
@@ -779,10 +843,12 @@ impl ExtendedChannel {
         // all other future jobs are now useless
         self.future_jobs.clear();
         self.future_job_order.clear();
+        self.future_jobs_bytes = 0;
 
         // mark all past jobs as stale, so that shares are not propagated
         self.stale_jobs = core::mem::take(&mut self.past_jobs);
         self.past_job_order.clear();
+        self.past_jobs_bytes = 0;
 
         // the job that was active under the previous chain tip goes stale with them rather
         // than being silently dropped, bypassing the MAX_PAST_JOBS cap: retiring it through
@@ -1584,6 +1650,162 @@ mod tests {
         for job_id in flood_size - 1 - MAX_PAST_JOBS as u32..flood_size - 1 {
             assert!(channel.get_past_job(job_id).is_some());
         }
+    }
+
+    #[test]
+    fn test_future_and_past_jobs_are_bounded_by_memory() {
+        use crate::client::MAX_FUTURE_JOBS_BYTES;
+        use crate::extranonce_manager::ExtranonceAllocator;
+
+        let channel_id = 1;
+        let mut allocator = ExtranonceAllocator::new(vec![], 1, 2, 0, [0; 16]).unwrap();
+        let old_prefix = allocator.allocate_extended(0).unwrap();
+        let new_prefix = allocator.allocate_extended(0).unwrap();
+
+        let mut channel = ExtendedChannel::new(
+            channel_id,
+            "user_identity".to_string(),
+            old_prefix.into(),
+            Target::from_le_bytes([0xff; 32]),
+            1.0,
+            true,
+            4u16,
+            None,
+        )
+        .unwrap();
+
+        // Build a valid coinbase whose suffix + merkle_path approach wire limits (> 78 KiB).
+        // Prefix: version(4) + vin_cnt(1) + null_outpoint(36) + script_len(1: 7 bytes = 2 prefix + 5 extranonce) + height_prefix(2)
+        // Suffix: sequence(4) + vout_cnt(1) + value(8) + script_len(3: 0xfd + u16) + OP_RETURN(1) + padding + locktime(4)
+        let prefix_bytes = vec![
+            2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 7, 82, 0,
+        ];
+        // Max B064K suffix (65,535 bytes): 4 seq + 1 vout_cnt + 8 value + 3 varint + 65,515 script + 4 locktime = 65,535
+        let script_len: u16 = 65_515;
+        let mut suffix_bytes = Vec::with_capacity(u16::MAX as usize);
+        suffix_bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+        suffix_bytes.push(1); // 1 output
+        suffix_bytes.extend_from_slice(&0u64.to_le_bytes()); // value = 0
+        suffix_bytes.push(0xfd); // 3-byte CompactSize
+        suffix_bytes.extend_from_slice(&script_len.to_le_bytes());
+        suffix_bytes.push(0x6a); // OP_RETURN
+        suffix_bytes.resize(suffix_bytes.len() + script_len as usize - 1, 0x00);
+        suffix_bytes.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        assert_eq!(suffix_bytes.len(), u16::MAX as usize);
+
+        let heavy_merkle_path: binary_sv2::Seq0255Owned<binary_sv2::U256Owned> =
+            vec![[0x22; 32].into(); 255].try_into().unwrap();
+        let ntime = 1746839905u32;
+        let prev_hash: binary_sv2::U256Owned = [
+            200, 53, 253, 129, 214, 31, 43, 84, 179, 58, 58, 76, 128, 213, 24, 53, 38, 144, 205,
+            88, 172, 20, 251, 22, 217, 141, 21, 221, 21, 0, 0, 0,
+        ]
+        .into();
+        let nbits = 503543726u32;
+
+        let make_heavy_job = |job_id: u32, ntime_start: Option<u32>| NewExtendedMiningJob {
+            channel_id,
+            job_id,
+            ntime_start: Sv2Option::new(ntime_start),
+            version: 536870912,
+            version_rolling_allowed: true,
+            coinbase_tx_prefix: prefix_bytes.clone().try_into().unwrap(),
+            coinbase_tx_suffix: suffix_bytes.clone().try_into().unwrap(),
+            merkle_path: heavy_merkle_path.clone(),
+        };
+
+        // --- Future job flood (including retired prefix release) ---
+        channel
+            .on_new_extended_mining_job(make_heavy_job(0, None))
+            .unwrap();
+        let single_job_bytes = channel.get_future_job(0).unwrap().memory_bytes();
+        assert!(single_job_bytes * 2 > MAX_FUTURE_JOBS_BYTES);
+
+        // Rotate prefix out so future job 0 is the only job holding old_prefix.
+        channel.set_extranonce_prefix(new_prefix.into()).unwrap();
+        assert_eq!(allocator.allocated_count(), 2);
+
+        let flood_size = (MAX_FUTURE_JOBS * 2) as u32;
+        for job_id in 1..flood_size {
+            channel
+                .on_new_extended_mining_job(make_heavy_job(job_id, None))
+                .unwrap();
+            assert_eq!(channel.get_future_jobs_count(), 1);
+            assert_eq!(channel.future_jobs_bytes, single_job_bytes);
+        }
+
+        // Evicting future job 0 released old_prefix back to the allocator.
+        assert_eq!(allocator.allocated_count(), 1);
+        allocator.release_dropped_prefixes();
+        assert!(allocator.allocate_extended(0).is_ok());
+        for job_id in 0..flood_size - 1 {
+            assert!(channel.get_future_job(job_id).is_none());
+        }
+
+        // The single surviving max-size future job can be activated and mined on.
+        let latest_future_id = flood_size - 1;
+        channel
+            .on_set_new_prev_hash(SetNewPrevHashMp {
+                channel_id,
+                job_id: latest_future_id,
+                prev_hash: prev_hash.clone(),
+                nbits,
+                ntime_start: ntime,
+            })
+            .unwrap();
+        assert_eq!(channel.future_jobs_bytes, 0);
+        let share_ok = channel.validate_share(SubmitSharesExtended {
+            channel_id,
+            sequence_number: 0,
+            job_id: latest_future_id,
+            nonce: 0,
+            ntime,
+            version: 536870912,
+            extranonce: vec![0, 0, 0, 0].try_into().unwrap(),
+        });
+        assert!(share_ok.is_ok());
+
+        // --- Past & stale job flood ---
+        for job_id in 1_000..1_000 + flood_size {
+            channel
+                .on_new_extended_mining_job(make_heavy_job(job_id, Some(ntime)))
+                .unwrap();
+            assert_eq!(channel.get_past_jobs_count(), 1);
+            assert_eq!(channel.past_jobs_bytes, single_job_bytes);
+        }
+
+        // Evicted past job's shares are rejected as InvalidJobId.
+        assert!(channel.get_past_job(latest_future_id).is_none());
+        let share_evicted = channel.validate_share(SubmitSharesExtended {
+            channel_id,
+            sequence_number: 1,
+            job_id: latest_future_id,
+            nonce: 0,
+            ntime,
+            version: 536870912,
+            extranonce: vec![0, 0, 0, 0].try_into().unwrap(),
+        });
+        assert!(matches!(
+            share_evicted,
+            Err(ShareValidationError::InvalidJobId(_))
+        ));
+
+        // Tip transition drains past + displaced active into stale_jobs: at most 2 heavy jobs.
+        channel
+            .on_new_extended_mining_job(make_heavy_job(2_000, None))
+            .unwrap();
+        channel
+            .on_set_new_prev_hash(SetNewPrevHashMp {
+                channel_id,
+                job_id: 2_000,
+                prev_hash,
+                nbits,
+                ntime_start: ntime + 1,
+            })
+            .unwrap();
+        assert_eq!(channel.past_jobs_bytes, 0);
+        assert_eq!(channel.get_stale_jobs_count(), 2);
     }
 
     #[test]

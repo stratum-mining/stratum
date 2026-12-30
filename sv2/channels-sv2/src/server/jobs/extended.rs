@@ -1,5 +1,6 @@
-use super::Job;
+use super::{tx_outs_heap_bytes, Job, MeasuredJob};
 use crate::{
+    client::new_extended_mining_job_heap_bytes,
     outputs::deserialize_template_outputs,
     server::jobs::{error::ExtendedJobError, JobOrigin},
 };
@@ -48,6 +49,18 @@ impl Job for ExtendedJob {
 
     fn activate(&mut self, ntime_start: u32) {
         self.activate(ntime_start);
+    }
+}
+
+impl MeasuredJob for ExtendedJob {
+    fn memory_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + self.origin.heap_bytes()
+            + self.extranonce_prefix.capacity()
+            + tx_outs_heap_bytes(&self.coinbase_outputs, self.coinbase_outputs.capacity())
+            + self.coinbase_tx_prefix_with_bip141.capacity()
+            + self.coinbase_tx_suffix_with_bip141.capacity()
+            + new_extended_mining_job_heap_bytes(&self.job_message)
     }
 }
 

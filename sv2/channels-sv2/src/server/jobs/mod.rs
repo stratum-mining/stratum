@@ -26,7 +26,9 @@ pub mod factory;
 pub(crate) mod job_store;
 pub mod standard;
 
+use crate::client::merkle_path_heap_bytes;
 use binary_sv2::{B064KOwned, Seq0255Owned, U256Owned};
+use bitcoin::transaction::TxOut;
 use mining_sv2::SetCustomMiningJobOwned;
 use template_distribution_sv2::NewTemplateOwned;
 
@@ -49,6 +51,47 @@ impl JobOrigin {
             JobOrigin::SetCustomMiningJob(_) | JobOrigin::Prebuilt => None,
         }
     }
+
+    /// Estimates the heap bytes owned by this origin message.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            JobOrigin::NewTemplate(template) => {
+                template.coinbase_prefix.len()
+                    + template.coinbase_tx_outputs.len()
+                    + merkle_path_heap_bytes(&template.merkle_path)
+            }
+            JobOrigin::SetCustomMiningJob(custom_job) => {
+                custom_job.token.len()
+                    + 32 // prev_hash: U256Owned
+                    + custom_job.coinbase_prefix.len()
+                    + custom_job.coinbase_tx_outputs.len()
+                    + merkle_path_heap_bytes(&custom_job.merkle_path)
+            }
+            JobOrigin::Prebuilt => 0,
+        }
+    }
+}
+
+/// Estimates the heap bytes owned by a `Vec<TxOut>`, including each non-empty `ScriptBuf`'s
+/// separate allocation.
+///
+/// Each non-empty script owns its own heap allocation, so a minimum 32-byte chunk accounts for
+/// allocator metadata and rounding when a peer packs thousands of tiny (e.g. one-byte) outputs
+/// into a single `B064K`.
+pub(crate) fn tx_outs_heap_bytes(outputs: &[TxOut], capacity: usize) -> usize {
+    let vec_backing = capacity * core::mem::size_of::<TxOut>();
+    let scripts: usize = outputs
+        .iter()
+        .map(|out| {
+            let len = out.script_pubkey.len();
+            if len == 0 {
+                0
+            } else {
+                len.max(32)
+            }
+        })
+        .sum();
+    vec_backing + scripts
 }
 
 /// A job whose coinbase and merkle path the channel's
@@ -117,4 +160,11 @@ pub trait Job: Send + Sync {
 
     /// Activates the job for a new chain tip or prev_hash header timestamp.
     fn activate(&mut self, prev_hash_ntime_start: u32);
+}
+
+/// Crate-internal extension of [`Job`] reporting the job's estimated retained memory footprint,
+/// used by [`job_store::JobStore`] to enforce byte bounds alongside count caps.
+pub(crate) trait MeasuredJob: Job {
+    /// Returns the estimated total memory (struct + heap allocations) held by this job, in bytes.
+    fn memory_bytes(&self) -> usize;
 }
