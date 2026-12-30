@@ -755,14 +755,22 @@ impl StandardChannel {
     /// [`validate_share`](Self::validate_share) bounds its shares by that `ntime_start`.
     ///
     /// Returns the job ID, which identifies the job to the miner and to
-    /// [`activate_future_job`](Self::activate_future_job);
-    /// [`StandardChannelError::ChainTipNotSet`] for an active job without a chain tip;
-    /// [`StandardChannelError::JobNtimeStartBelowChainTip`] for an active job whose `ntime_start`
-    /// is below the tip's, which §5.3.15 forbids; and [`StandardChannelError::JobFactoryError`]
-    /// wrapping
-    /// [`JobFactoryError::InvalidPrebuiltCoinbase`](crate::server::jobs::error::JobFactoryError::InvalidPrebuiltCoinbase)
-    /// if the bytes around the extranonce prefix do not deserialize as a coinbase transaction.
-    /// The channel is left unchanged in every error case.
+    /// [`activate_future_job`](Self::activate_future_job).
+    ///
+    /// The following errors leave the channel unchanged.
+    ///
+    /// - [`StandardChannelError::ChainTipNotSet`] for an active job without a chain tip.
+    /// - [`StandardChannelError::JobNtimeStartBelowChainTip`] for an active job whose
+    ///   `ntime_start` is below the tip's, which §5.3.15 forbids.
+    /// - [`StandardChannelError::JobFactoryError`] wrapping
+    ///   [`JobFactoryError::InvalidPrebuiltCoinbase`](crate::server::jobs::error::JobFactoryError::InvalidPrebuiltCoinbase)
+    ///   if the transaction fails to deserialize as a coinbase with a zero-filled extranonce
+    ///   of the same length as this channel's prefix.
+    ///
+    /// The factory then assigns a job ID. If computing the merkle root with the channel's
+    /// actual prefix fails, [`StandardChannelError::StandardJobError`] wraps
+    /// [`StandardJobError::FailedToCalculateMerkleRoot`](crate::server::jobs::error::StandardJobError::FailedToCalculateMerkleRoot).
+    /// This consumes the job ID without storing the job.
     pub fn on_prebuilt_job(&mut self, job: PrebuiltJob) -> Result<u32, StandardChannelError> {
         if let Some(ntime_start) = job.ntime_start {
             let chain_tip = self
