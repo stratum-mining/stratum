@@ -26,3 +26,22 @@ jobs:
       # also check test compilation without running tests
       - name: Check Test Compilation for Workspace
         run: cargo test --no-run
+
+      # `secp256k1-sys`, a dependency of `bitcoin`, compiles C for the target.
+      # `gcc-riscv64-unknown-elf` compiles for 32-bit RISC-V too. No C library
+      # is installed: when `string.h` is missing, `secp256k1-sys` compiles
+      # against the stub headers it ships. A dependency whose C code needs
+      # more than those needs a C library package here.
+      - name: Install C cross-compilers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi gcc-riscv64-unknown-elf
+
+      # A build for the host cannot tell that a dependency pulls in `std`, or
+      # that the code needs something a microcontroller does not have. This
+      # step and the install above are part of this job so that such a
+      # regression fails a check that merging requires.
+      - name: Build channels_sv2 with no_std for bare-metal targets
+        run: |
+          for target in thumbv8m.main-none-eabihf thumbv8m.main-none-eabi riscv32imac-unknown-none-elf; do
+            rustup target add "$target"
+            cargo build -p channels_sv2 --features no_std --target "$target"
+          done
