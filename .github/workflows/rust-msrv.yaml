@@ -26,3 +26,34 @@ jobs:
       # also check test compilation without running tests
       - name: Check Test Compilation for Workspace
         run: cargo test --no-run
+
+  channels-bare-metal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v1.2.0
+
+      - name: Install Rust (1.75)
+        uses: dtolnay/rust-toolchain@1.75
+        with:
+          targets: thumbv8m.main-none-eabihf,thumbv8m.main-none-eabi,riscv32imac-unknown-none-elf
+
+      # secp256k1-sys compiles C. clang can target all three bare metal triples.
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+
+      - name: Build channels_sv2 for bare metal
+        env:
+          CC_thumbv8m_main_none_eabihf: clang
+          CFLAGS_thumbv8m_main_none_eabihf: --target=thumbv8m.main-none-eabihf
+          AR_thumbv8m_main_none_eabihf: llvm-ar
+          CC_thumbv8m_main_none_eabi: clang
+          CFLAGS_thumbv8m_main_none_eabi: --target=thumbv8m.main-none-eabi
+          AR_thumbv8m_main_none_eabi: llvm-ar
+          CC_riscv32imac_unknown_none_elf: clang
+          CFLAGS_riscv32imac_unknown_none_elf: --target=riscv32-unknown-none-elf
+          AR_riscv32imac_unknown_none_elf: llvm-ar
+        run: |
+          cargo build -p channels_sv2 --features no_std --target thumbv8m.main-none-eabihf
+          cargo build -p channels_sv2 --features no_std --target thumbv8m.main-none-eabi
+          cargo build -p channels_sv2 --features no_std --target riscv32imac-unknown-none-elf

@@ -1211,4 +1211,39 @@ mod tests {
         assert_eq!(alloc.total_extranonce_len(), 32);
         assert_eq!(alloc.rollable_extranonce_size(), 29);
     }
+
+    #[test]
+    fn concurrent_prefix_drops_mark_every_slot() {
+        let mut alloc = ExtranonceAllocator::new(Vec::new(), 8, 200, 0, [0; 16]).unwrap();
+        let prefixes: Vec<_> = (0..200)
+            .map(|_| alloc.allocate_extended(7).unwrap())
+            .collect();
+        assert_eq!(alloc.allocated_count(), 200);
+        let mut seen = HashSet::new();
+        for prefix in &prefixes {
+            assert!(seen.insert(prefix.as_bytes().to_vec()), "duplicate prefix");
+        }
+
+        let mut groups = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for (i, prefix) in prefixes.into_iter().enumerate() {
+            groups[i % 4].push(prefix);
+        }
+        let handles: Vec<_> = groups
+            .into_iter()
+            .map(|group| std::thread::spawn(move || drop(group)))
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(alloc.allocated_count(), 0);
+        assert_eq!(alloc.reserved_count(), 200);
+        assert!(alloc.allocate_extended(7).is_err());
+        alloc.release_dropped_prefixes();
+        assert_eq!(alloc.reserved_count(), 0);
+        let reused = alloc.allocate_extended(7).unwrap();
+        assert_eq!(alloc.allocated_count(), 1);
+        drop(reused);
+        assert_eq!(alloc.allocated_count(), 0);
+    }
 }
