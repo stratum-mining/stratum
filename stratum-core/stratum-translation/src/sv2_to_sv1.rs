@@ -12,6 +12,7 @@ use crate::error::{Result, StratumTranslationError};
 use bitcoin::Target;
 use channels_sv2::bip141::try_strip_bip141;
 use mining_sv2::{NewExtendedMiningJobOwned, SetNewPrevHashOwned, SetTargetOwned};
+use primitive_types::{U256, U512};
 use serde_json::Value;
 use tracing::debug;
 use v1::{
@@ -165,20 +166,54 @@ pub fn build_sv1_set_difficulty_from_sv2_target_with_integer_power_of_two_roundi
     target: Target,
     minimum_difficulty_for_integer_power_of_two_rounding: f64,
 ) -> Result<json_rpc::Message> {
-    let value = integer_power_of_two_sv1_difficulty_value_from_difficulty(
-        target.difficulty_float(),
+    let value = integer_power_of_two_sv1_difficulty_value_from_target(
+        target,
         minimum_difficulty_for_integer_power_of_two_rounding,
     )?;
     Ok(build_sv1_set_difficulty_notification(value))
 }
 
-/// Returns the SV1 difficulty that will be advertised for `difficulty` under the integer
+fn target_as_u256(target: Target) -> U256 {
+    U256::from_big_endian(&target.to_be_bytes())
+}
+
+/// Returns whether `Target::MAX / target` is at least the exact value of `threshold`.
+fn target_reaches_difficulty(max_target: U256, target: U256, threshold: f64) -> bool {
+    debug_assert!(threshold.is_finite() && threshold >= 1.0);
+
+    let bits = threshold.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    if exponent >= 224 {
+        // Target::MAX is less than 2^224, so even the easiest target has lower difficulty.
+        return false;
+    }
+    let fraction = bits & ((1u64 << 52) - 1);
+    let significand = U512::from((1u64 << 52) | fraction);
+    let shift = exponent - 52;
+
+    let max_target = U512::from(max_target);
+    let target = U512::from(target);
+
+    if shift >= 0 {
+        let threshold = significand << shift as usize;
+        if threshold > max_target {
+            return false;
+        }
+        threshold * target <= max_target
+    } else {
+        let shift = (-shift) as usize;
+        (max_target << shift) >= significand * target
+    }
+}
+
+/// Returns the SV1 difficulty that will be advertised for `target` under the integer
 /// power-of-two rounding policy: unchanged below the threshold, otherwise the largest integer
 /// power of two not exceeding it.
-fn advertised_sv1_difficulty_from_difficulty(
-    difficulty: f64,
+fn advertised_sv1_difficulty_from_target(
+    target: Target,
     minimum_difficulty_for_integer_power_of_two_rounding: f64,
 ) -> Result<AdvertisedSv1Difficulty> {
+    let difficulty = target.difficulty_float();
     if !difficulty.is_finite() || difficulty <= 0.0 {
         return Err(StratumTranslationError::InvalidSv1Difficulty(difficulty));
     }
@@ -193,16 +228,23 @@ fn advertised_sv1_difficulty_from_difficulty(
         );
     }
 
-    if difficulty < minimum_difficulty_for_integer_power_of_two_rounding {
+    let max_target = target_as_u256(Target::MAX);
+    let target = target_as_u256(target);
+    if !target_reaches_difficulty(
+        max_target,
+        target,
+        minimum_difficulty_for_integer_power_of_two_rounding,
+    ) {
         return Ok(AdvertisedSv1Difficulty::Unrounded);
     }
 
-    let integer_difficulty = difficulty.floor();
-    if integer_difficulty >= u64::MAX as f64 {
+    let integer_difficulty = max_target / target;
+    if integer_difficulty > U256::from(u64::MAX) {
         return Err(StratumTranslationError::Sv1DifficultyOverflow(difficulty));
     }
 
-    let integer_difficulty = integer_difficulty as u64;
+    let integer_difficulty = integer_difficulty.as_u64();
+    debug_assert!(integer_difficulty >= 1);
     let exponent = 63 - integer_difficulty.leading_zeros();
 
     Ok(AdvertisedSv1Difficulty::Rounded { exponent })
@@ -224,8 +266,8 @@ pub fn sv1_advertised_target_from_sv2_target(
     target: Target,
     minimum_difficulty_for_integer_power_of_two_rounding: f64,
 ) -> Result<Target> {
-    match advertised_sv1_difficulty_from_difficulty(
-        target.difficulty_float(),
+    match advertised_sv1_difficulty_from_target(
+        target,
         minimum_difficulty_for_integer_power_of_two_rounding,
     )? {
         AdvertisedSv1Difficulty::Unrounded => Ok(target),
@@ -254,15 +296,16 @@ fn target_from_power_of_two_exponent(exponent: u32) -> Target {
     Target::from_be_bytes(out)
 }
 
-fn integer_power_of_two_sv1_difficulty_value_from_difficulty(
-    difficulty: f64,
+fn integer_power_of_two_sv1_difficulty_value_from_target(
+    target: Target,
     minimum_difficulty_for_integer_power_of_two_rounding: f64,
 ) -> Result<Value> {
-    match advertised_sv1_difficulty_from_difficulty(
-        difficulty,
+    match advertised_sv1_difficulty_from_target(
+        target,
         minimum_difficulty_for_integer_power_of_two_rounding,
     )? {
         AdvertisedSv1Difficulty::Unrounded => {
+            let difficulty = target.difficulty_float();
             let value = serde_json::Number::from_f64(difficulty)
                 .ok_or(StratumTranslationError::InvalidSv1Difficulty(difficulty))?;
             Ok(Value::Number(value))
@@ -291,6 +334,13 @@ mod tests {
 
     fn dummy_target() -> Target {
         Target::from_le_bytes([0xffu8; 32])
+    }
+
+    fn target_for_integer_difficulty(difficulty: u64) -> Target {
+        let max = primitive_types::U256::from_big_endian(&Target::MAX.to_be_bytes());
+        let target = max / primitive_types::U256::from(difficulty);
+        assert_eq!(max / target, primitive_types::U256::from(difficulty));
+        Target::from_be_bytes(target.to_big_endian())
     }
 
     fn set_difficulty_value(msg: &json_rpc::Message) -> &Value {
@@ -338,7 +388,10 @@ mod tests {
 
     #[test]
     fn test_integer_power_of_two_difficulty_keeps_value_below_threshold() {
-        let value = integer_power_of_two_sv1_difficulty_value_from_difficulty(0.25, 1.0)
+        let max = primitive_types::U256::from_big_endian(&Target::MAX.to_be_bytes());
+        let target =
+            Target::from_be_bytes((max * primitive_types::U256::from(4u8)).to_big_endian());
+        let value = integer_power_of_two_sv1_difficulty_value_from_target(target, 1.0)
             .expect("valid value");
 
         assert_eq!(value.as_f64(), Some(0.25));
@@ -347,8 +400,10 @@ mod tests {
 
     #[test]
     fn test_integer_power_of_two_difficulty_rejects_threshold_below_one() {
+        let target = target_for_integer_difficulty(1);
+
         assert!(matches!(
-            integer_power_of_two_sv1_difficulty_value_from_difficulty(0.25, 0.1),
+            integer_power_of_two_sv1_difficulty_value_from_target(target, 0.1),
             Err(StratumTranslationError::InvalidSv1IntegerPowerOfTwoRoundingThreshold(_))
         ));
     }
@@ -356,20 +411,21 @@ mod tests {
     #[test]
     fn test_integer_power_of_two_difficulty_rounds_down() {
         let cases = [
-            (1.0, 1),
-            (2.0, 2),
-            (2.1, 2),
-            (3.9, 2),
-            (10_000.0, 8_192),
-            (12_500.0, 8_192),
-            (20_000.0, 16_384),
-            (50_000.0, 32_768),
-            (65_536.0, 65_536),
-            (100_000.0, 65_536),
+            (1, 1),
+            (2, 2),
+            (3, 2),
+            (4, 4),
+            (10_000, 8_192),
+            (12_500, 8_192),
+            (20_000, 16_384),
+            (50_000, 32_768),
+            (65_536, 65_536),
+            (100_000, 65_536),
         ];
 
         for (difficulty, expected) in cases {
-            let value = integer_power_of_two_sv1_difficulty_value_from_difficulty(difficulty, 1.0)
+            let target = target_for_integer_difficulty(difficulty);
+            let value = integer_power_of_two_sv1_difficulty_value_from_target(target, 1.0)
                 .expect("valid value");
 
             assert_eq!(value.as_u64(), Some(expected), "difficulty={difficulty}");
@@ -457,31 +513,78 @@ mod tests {
     }
 
     #[test]
-    fn test_integer_power_of_two_difficulty_rejects_invalid_values() {
-        for difficulty in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(matches!(
-                integer_power_of_two_sv1_difficulty_value_from_difficulty(difficulty, 1.0),
-                Err(StratumTranslationError::InvalidSv1Difficulty(_))
-            ));
-        }
+    fn test_integer_power_of_two_difficulty_rejects_zero_target() {
+        let target = Target::from_le_bytes([0; 32]);
+
+        assert!(matches!(
+            integer_power_of_two_sv1_difficulty_value_from_target(target, 1.0),
+            Err(StratumTranslationError::InvalidSv1Difficulty(_))
+        ));
+        assert!(matches!(
+            sv1_advertised_target_from_sv2_target(target, 1.0),
+            Err(StratumTranslationError::InvalidSv1Difficulty(_))
+        ));
     }
 
     #[test]
     fn test_integer_power_of_two_difficulty_rejects_invalid_rounding_threshold() {
+        let target = target_for_integer_difficulty(1);
+
         for rounding_threshold in [0.0, 0.5, -1.0, f64::NAN, f64::INFINITY] {
             assert!(matches!(
-                integer_power_of_two_sv1_difficulty_value_from_difficulty(1.0, rounding_threshold),
+                integer_power_of_two_sv1_difficulty_value_from_target(target, rounding_threshold),
                 Err(StratumTranslationError::InvalidSv1IntegerPowerOfTwoRoundingThreshold(_))
             ));
         }
     }
 
     #[test]
-    fn test_integer_power_of_two_difficulty_rejects_overflow() {
+    fn test_integer_power_of_two_difficulty_boundary_at_u64_max() {
+        let target = target_for_integer_difficulty(u64::MAX);
+        let message = build_sv1_set_difficulty_from_sv2_target_with_integer_power_of_two_rounding(
+            target, 1.0,
+        )
+        .expect("u64::MAX fits and rounds down to 2^63");
+        assert_eq!(set_difficulty_value(&message).as_u64(), Some(1u64 << 63));
+        assert_eq!(
+            sv1_advertised_target_from_sv2_target(target, 1.0).expect("valid target"),
+            target_from_power_of_two_exponent(63)
+        );
+
+        let target = Target::from_le_bytes([
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ]);
         assert!(matches!(
-            integer_power_of_two_sv1_difficulty_value_from_difficulty(u64::MAX as f64, 1.0),
+            integer_power_of_two_sv1_difficulty_value_from_target(target, 1.0),
             Err(StratumTranslationError::Sv1DifficultyOverflow(_))
         ));
+        assert!(matches!(
+            sv1_advertised_target_from_sv2_target(target, 1.0),
+            Err(StratumTranslationError::Sv1DifficultyOverflow(_))
+        ));
+    }
+
+    #[test]
+    fn test_integer_power_of_two_difficulty_accepts_exact_quotient_below_u64_max() {
+        // The little-endian target reported by the fuzz target after zero-padding its input. Its
+        // exact integer difficulty (`Target::MAX / target`) is 18_446_744_073_709_551_610, which
+        // is u64::MAX - 5 and therefore rounds down to 2^63.
+        let target = Target::from_le_bytes([
+            0x05, 0xff, 0x41, 0x02, 0x00, 0x00, 0x00, 0xc4, 0xc5, 0xff, 0x89, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ]);
+
+        let message = build_sv1_set_difficulty_from_sv2_target_with_integer_power_of_two_rounding(
+            target, 1.0,
+        )
+        .expect("a difficulty that fits in u64 must not report overflow");
+        assert_eq!(set_difficulty_value(&message).as_u64(), Some(1u64 << 63));
+
+        let advertised = sv1_advertised_target_from_sv2_target(target, 1.0)
+            .expect("a difficulty that fits in u64 must produce a validation target");
+        assert_eq!(advertised, target_from_power_of_two_exponent(63));
     }
 
     #[test]
