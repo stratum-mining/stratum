@@ -1190,6 +1190,7 @@ dependencies = [
  "bitcoin",
  "channels_sv2",
  "mining_sv2",
+ "primitive-types",
  "serde_json",
  "sv1_api",
  "tracing",
