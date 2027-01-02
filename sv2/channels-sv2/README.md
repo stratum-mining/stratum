@@ -16,6 +16,12 @@ The `client` module is compatible with `no_std` environments. To enable this mod
 cargo build --features no_std
 ```
 
+CI builds this configuration for `thumbv8m.main-none-eabihf`, `thumbv8m.main-none-eabi` and `riscv32imac-unknown-none-elf`. For a bare-metal target (`target_os = "none"`), this crate takes `bitcoin`, `primitive-types` and `tracing` without their default features, which need `std`. Another crate in the same build can still enable them. A bare-metal build needs:
+
+- Cargo's feature resolver version 2 or later. With `resolver = "1"` the default features are enabled for every target.
+- A C cross-compiler for the target (e.g. `arm-none-eabi-gcc`), because `secp256k1-sys`, a dependency of `bitcoin`, compiles C.
+- A target with atomic compare-and-swap, which `tracing` and the extranonce prefix types use. `thumbv6m-none-eabi` and `riscv32imc-unknown-none-elf`, for example, do not have it.
+
 ## Prefix updates and allocation lifetime
 
 The allocator divides the extranonce into
