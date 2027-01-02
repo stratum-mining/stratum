@@ -93,7 +93,7 @@ use tracing::{debug, warn};
 /// - the channel's chain tip
 #[derive(Debug)]
 pub struct StandardChannel {
-    pub channel_id: u32,
+    channel_id: u32,
     user_identity: String,
     extranonce_prefix: ExtranoncePrefix,
     requested_max_target: Target,
