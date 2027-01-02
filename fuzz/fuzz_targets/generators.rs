@@ -632,3 +632,32 @@ pub fn gen_submit_solution(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
     buf.extend_from_slice(&gen_b064k(u)?); // coinbase_tx
     Ok(buf)
 }
+
+// ============================================================================
+// Extensions Negotiation Messages
+// ============================================================================
+
+/// Generates a wire-valid `RequestExtensions` message.
+pub fn gen_request_extensions(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(34);
+    buf.extend_from_slice(&gen_u16(u)?); // request_id
+    buf.extend_from_slice(&gen_seq064k(u, gen_u16, 16)?); // requested_extensions
+    Ok(buf)
+}
+
+/// Generates a wire-valid `RequestExtensions.Success` message.
+pub fn gen_request_extensions_success(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(34);
+    buf.extend_from_slice(&gen_u16(u)?); // request_id
+    buf.extend_from_slice(&gen_seq064k(u, gen_u16, 16)?); // supported_extensions
+    Ok(buf)
+}
+
+/// Generates a wire-valid `RequestExtensions.Error` message.
+pub fn gen_request_extensions_error(u: &mut Unstructured) -> arbitrary::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(68);
+    buf.extend_from_slice(&gen_u16(u)?); // request_id
+    buf.extend_from_slice(&gen_seq064k(u, gen_u16, 16)?); // unsupported_extensions
+    buf.extend_from_slice(&gen_seq064k(u, gen_u16, 16)?); // required_extensions
+    Ok(buf)
+}
